@@ -36,6 +36,9 @@ pub struct Params {
     pub reset_radius: usize,
     /// Local resets before the run is declared failed.
     pub max_resets: usize,
+    /// How strongly class shares are pulled towards `Solver::set_class_targets`
+    /// (0 = off, 1 = proportional, higher = stricter).
+    pub density_strength: f64,
 }
 
 impl Default for Params {
@@ -47,6 +50,7 @@ impl Default for Params {
             max_backtracks: 40,
             reset_radius: 4,
             max_resets: 400,
+            density_strength: 0.0,
         }
     }
 }
@@ -68,6 +72,8 @@ pub struct Stats {
     pub single_cells: u32,
     /// Chunk placements rolled back because propagation failed.
     pub chunk_fails: u32,
+    /// Chunks planted away from the frontier by the density control.
+    pub seeds: u32,
     /// Constraint cells that had to be relaxed because they were unsatisfiable.
     pub relaxed: u32,
 }
@@ -93,7 +99,7 @@ const CACHE_MIN_COUNT: u32 = 48;
 const CACHE_MAX_ENTRIES: usize = 512;
 const MAX_DECISIONS: usize = 400;
 const CHUNK_TRIES: usize = 400;
-const CHUNK_CANDIDATES: usize = 6;
+const CHUNK_CANDIDATES: usize = 12;
 
 pub struct Solver {
     m: Rc<Model>,
@@ -136,6 +142,16 @@ pub struct Solver {
     /// Per chunk id - 1: (rect x, rect y, source x, source y).
     chunk_src: Vec<(usize, usize, usize, usize)>,
 
+    /// Class of each collapsed cell (255 = open) and totals per class.
+    cell_class: Vec<u8>,
+    class_count: Vec<u32>,
+    /// Target share per class among regulated classes (< 0 = not regulated).
+    targets: Vec<f64>,
+    /// Estimated number of cells that will end up in a regulated class.
+    regulated_total: f64,
+    /// Current per-class weight multipliers from the density control.
+    density: Vec<f64>,
+
     best_progress: usize,
     bt_since_progress: usize,
     status: Status,
@@ -176,6 +192,11 @@ impl Solver {
             chunk_of: vec![0; cells],
             next_chunk: 1,
             chunk_src: Vec::new(),
+            cell_class: vec![255; cells],
+            class_count: vec![0; model.num_classes],
+            targets: vec![-1.0; model.num_classes],
+            regulated_total: 0.0,
+            density: vec![1.0; model.num_classes],
             best_progress: 0,
             bt_since_progress: 0,
             status: Status::Failed,
@@ -207,6 +228,62 @@ impl Solver {
         }
         self.allowed.copy_from_slice(allowed);
         Ok(())
+    }
+
+    /// Target share per class (index = class). Negative entries are not
+    /// regulated; the others are normalised to sum to 1 and compared against
+    /// the cells that end up in any regulated class. Typically: the land
+    /// class shares of the template, so land painted by the user gets the
+    /// same mix of plains, forest and mountains.
+    pub fn set_class_targets(&mut self, targets: &[f64]) {
+        let n = self.m.num_classes;
+        let mut t: Vec<f64> = (0..n).map(|c| targets.get(c).copied().unwrap_or(-1.0)).collect();
+        let sum: f64 = t.iter().filter(|&&v| v >= 0.0).sum();
+        if sum > 0.0 {
+            t.iter_mut().filter(|v| **v >= 0.0).for_each(|v| *v /= sum);
+        }
+        self.targets = t;
+    }
+
+    /// Collapsed cells per class.
+    pub fn class_counts(&self) -> &[u32] {
+        &self.class_count
+    }
+
+    fn regulated_mask(&self) -> u32 {
+        self.targets
+            .iter()
+            .enumerate()
+            .filter(|(_, &t)| t >= 0.0)
+            .fold(0, |m, (c, _)| m | 1 << c)
+    }
+
+    /// Per-class multipliers: target share divided by the share placed so
+    /// far. The placed share is smoothed with a prior of `target` over a few
+    /// percent of the area, so the pull starts after the first chunks (not
+    /// only once a class lags far behind, which would cram it into the last
+    /// open cells) and keeps acting while a class stays below its target.
+    fn update_density(&mut self) {
+        self.density.iter_mut().for_each(|d| *d = 1.0);
+        let strength = self.params.density_strength;
+        let mask = self.regulated_mask();
+        if strength <= 0.0 || mask == 0 || self.regulated_total <= 0.0 {
+            return;
+        }
+        let placed: f64 = (0..self.m.num_classes)
+            .filter(|c| mask >> c & 1 == 1)
+            .map(|c| self.class_count[c] as f64)
+            .sum();
+        let prior = (0.03 * self.regulated_total).max(20.0);
+        for c in 0..self.m.num_classes {
+            if mask >> c & 1 == 0 {
+                continue;
+            }
+            let t = self.targets[c];
+            let share = (self.class_count[c] as f64 + t * prior) / (placed + prior);
+            let ratio = if t > 0.0 { t / share.max(1e-6) } else { 0.0 };
+            self.density[c] = ratio.powf(strength).clamp(0.02, 50.0);
+        }
     }
 
     /// Initialise the wave from the constraints and propagate. Unsatisfiable
@@ -281,6 +358,17 @@ impl Solver {
             self.clear_history();
             if ok {
                 self.base.copy_from_slice(&self.wave);
+                let mask = self.regulated_mask();
+                let reg_bits = self.m.patterns_for_classes(mask);
+                self.regulated_total = if mask == 0 {
+                    0.0
+                } else {
+                    (0..self.w * self.h)
+                        .filter(|&c| {
+                            self.wave[c * wl..(c + 1) * wl].iter().zip(&reg_bits).any(|(a, b)| a & b != 0)
+                        })
+                        .count() as f64
+                };
                 self.best_progress = self.progress();
                 self.bt_since_progress = 0;
                 self.status = if self.undecided == 0 { Status::Done } else { Status::Running };
@@ -332,6 +420,21 @@ impl Solver {
             return self.status;
         };
         self.stats.steps += 1;
+        self.update_density();
+
+        // When a class lags far behind, plant a chunk of it in untouched
+        // territory now and then: next to the already generated area the
+        // wave rarely admits it any more.
+        let lag = self.density.iter().copied().fold(1.0, f64::max);
+        if self.params.chunk_max > 1 && lag > 2.0 && self.rng.f64() < ((lag - 1.0) / 20.0).min(0.5) {
+            if let Some(seed) = self.random_open_cell() {
+                if self.try_chunk(seed) {
+                    self.stats.seeds += 1;
+                    self.after_success();
+                    return self.status;
+                }
+            }
+        }
 
         if self.params.chunk_max > 1 && self.try_chunk(cell) {
             self.after_success();
@@ -496,13 +599,34 @@ impl Solver {
         best
     }
 
+    /// A random cell whose 3x3 surroundings are all still open.
+    fn random_open_cell(&mut self) -> Option<usize> {
+        for _ in 0..64 {
+            let cell = self.rng.below(self.w * self.h);
+            let (x, y) = ((cell % self.w) as isize, (cell / self.w) as isize);
+            let open = (-1..=1).all(|dy| {
+                (-1..=1).all(|dx| {
+                    let (nx, ny) = (x + dx, y + dy);
+                    nx < 0 || ny < 0 || nx >= self.w as isize || ny >= self.h as isize
+                        || self.count[nx as usize + ny as usize * self.w] > 1
+                })
+            });
+            if open {
+                return Some(cell);
+            }
+        }
+        None
+    }
+
     fn weighted_pick(&mut self, cell: usize) -> usize {
         let dom = &self.wave[cell * self.wl..(cell + 1) * self.wl];
-        let total: f64 = BitIter::new(dom).map(|p| self.m.weights[p]).sum();
+        let m = &self.m;
+        let weight = |p: usize| m.weights[p] * self.density[m.class_of[p] as usize];
+        let total: f64 = BitIter::new(dom).map(weight).sum();
         let mut r = self.rng.f64() * total;
         let mut last = 0;
         for p in BitIter::new(dom) {
-            r -= self.m.weights[p];
+            r -= weight(p);
             last = p;
             if r <= 0.0 {
                 return p;
@@ -581,14 +705,43 @@ impl Solver {
             candidates.extend_from_slice(&m.positions_of[p]);
         }
         let mut found: Vec<(f64, usize, usize)> = Vec::new();
+        // Classes the density control wants more of, for targeted sampling.
+        let wanted: Vec<(usize, f64)> = (0..m.num_classes)
+            .filter(|&c| self.density[c] > 1.2 && !m.positions_by_class[c].is_empty())
+            .map(|c| (c, self.density[c] - 1.0))
+            .collect();
+        let wanted_total: f64 = wanted.iter().map(|w| w.1).sum();
         if !candidates.is_empty() {
-            for _ in 0..CHUNK_TRIES.min(candidates.len() * 2) {
-                let q = candidates[self.rng.below(candidates.len())] as usize;
-                let (qx, qy) = (q % m.src_w, q / m.src_w);
-                if qx < ax || qy < ay {
-                    continue;
-                }
-                let (sx, sy) = (qx - ax, qy - ay);
+            for t in 0..CHUNK_TRIES.min(candidates.len() * 2 + if wanted.is_empty() { 0 } else { CHUNK_TRIES }) {
+                let (sx, sy) = if t % 2 == 1 && !wanted.is_empty() {
+                    // Targeted: put a cell of a wanted class somewhere inside
+                    // the rectangle; the fit check below rejects it if the
+                    // anchor cell cannot take that placement.
+                    let mut r = self.rng.f64() * wanted_total;
+                    let mut class = wanted[0].0;
+                    for &(c, w) in &wanted {
+                        class = c;
+                        r -= w;
+                        if r <= 0.0 {
+                            break;
+                        }
+                    }
+                    let list = &m.positions_by_class[class];
+                    let p = list[self.rng.below(list.len())] as usize;
+                    let (px, py) = (p % m.src_w, p / m.src_w);
+                    let (i, j) = (self.rng.below(rw), self.rng.below(rh));
+                    if px < i || py < j {
+                        continue;
+                    }
+                    (px - i, py - j)
+                } else {
+                    let q = candidates[self.rng.below(candidates.len())] as usize;
+                    let (qx, qy) = (q % m.src_w, q / m.src_w);
+                    if qx < ax || qy < ay {
+                        continue;
+                    }
+                    (qx - ax, qy - ay)
+                };
                 if sx + rw > m.src_w || sy + rh > m.src_h {
                     continue;
                 }
@@ -596,16 +749,23 @@ impl Solver {
                     continue;
                 }
                 let mut used = 0u32;
+                let mut gain = 0.0;
                 for j in 0..rh {
                     for i in 0..rw {
-                        used += self.usage[sx + i + (sy + j) * m.src_w];
+                        let pos = sx + i + (sy + j) * m.src_w;
+                        used += self.usage[pos];
+                        gain += self.density[m.class_of[m.src_pat[pos] as usize] as usize] - 1.0;
                     }
                 }
+                // Average pull of the chunk's content: positive when it brings
+                // under-represented classes. Weighted strongly enough to beat
+                // the ring heuristic, which otherwise favours plain chunks.
+                let gain = 3.0 * (gain / (rw * rh) as f64).max(-1.0);
                 // Prefer sources whose surroundings also fit the cells around
                 // the rectangle: that predicts whether the chunk will
                 // propagate cleanly (adjacency alone misses diagonal effects).
                 let ring_misfit = self.ring_misfit(&m, rect, sx, sy);
-                let score = ring_misfit * 4.0
+                let score = ring_misfit * 4.0 - gain
                     + used as f64 / (rw * rh) as f64 * self.params.copy_penalty
                     + self.rng.f64() * 0.5;
                 found.push((score, sx, sy));
@@ -985,6 +1145,17 @@ impl Solver {
             self.undecided += 1;
         }
         self.count[cell] = count;
+        let class = if count == 1 { self.m.class_of[first_bit(dom)] } else { 255 };
+        let old = self.cell_class[cell];
+        if old != class {
+            if old != 255 {
+                self.class_count[old as usize] -= 1;
+            }
+            if class != 255 {
+                self.class_count[class as usize] += 1;
+            }
+            self.cell_class[cell] = class;
+        }
         if count > 1 {
             let (mut sw, mut swlw) = (0.0, 0.0);
             for p in BitIter::new(dom) {
@@ -997,6 +1168,8 @@ impl Solver {
 
     fn recount_all(&mut self) {
         self.count.iter_mut().for_each(|c| *c = 2);
+        self.cell_class.iter_mut().for_each(|c| *c = 255);
+        self.class_count.iter_mut().for_each(|c| *c = 0);
         self.undecided = self.w * self.h;
         for cell in 0..self.w * self.h {
             self.update_cell(cell);

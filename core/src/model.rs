@@ -41,6 +41,8 @@ pub struct Model {
     pub src_pat: Vec<u32>,
     /// Source positions of each pattern (index into `src_pat`).
     pub positions_of: Vec<Vec<u32>>,
+    /// Source positions per class of their pattern.
+    pub positions_by_class: Vec<Vec<u32>>,
 }
 
 fn transform(pattern: &[u8], n: usize, f: impl Fn(usize, usize) -> (usize, usize)) -> Vec<u8> {
@@ -170,6 +172,11 @@ impl Model {
             positions_of[pat as usize].push(pos as u32);
         }
 
+        let mut positions_by_class = vec![Vec::new(); num_classes];
+        for (pos, &pat) in src_pat.iter().enumerate() {
+            positions_by_class[class_of[pat as usize] as usize].push(pos as u32);
+        }
+
         let weight_log_weights = weights.iter().map(|w| w * w.ln()).collect();
         Ok(Model {
             n,
@@ -186,6 +193,7 @@ impl Model {
             src_h,
             src_pat,
             positions_of,
+            positions_by_class,
         })
     }
 

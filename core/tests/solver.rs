@@ -3,7 +3,7 @@ use std::time::Instant;
 
 use wfc_core::model::Model;
 use wfc_core::solver::{Params, Solver, Status};
-use wfc_core::terrain::{self, LAND_MASK, WATER_MASK};
+use wfc_core::terrain::{self, BEACH, FOREST, GRASS, HILLS, LAND_MASK, MOUNTAIN, WATER_MASK};
 
 fn model(n: usize) -> Rc<Model> {
     let sample = terrain::sample_map(96, 96, 7);
@@ -120,6 +120,34 @@ fn source_map_matches_classes() {
         let (sx, sy) = (pos as usize % m.src_w, pos as usize / m.src_w);
         assert_eq!(sample[sx + sy * 96], classes[cell], "cell {cell}");
     }
+}
+
+#[test]
+fn density_control_moves_shares_towards_targets() {
+    let m = model(3);
+    let (w, h) = (64, 48);
+    // ask for far more mountains than the template has
+    let mut targets = vec![-1.0; 7];
+    targets[BEACH as usize] = 0.05;
+    targets[GRASS as usize] = 0.3;
+    targets[FOREST as usize] = 0.25;
+    targets[HILLS as usize] = 0.15;
+    targets[MOUNTAIN as usize] = 0.25;
+    let mountain_share = |strength: f64| {
+        let mut s = Solver::new(Rc::clone(&m), w, h, 8, Params { density_strength: strength, ..Params::default() });
+        s.set_constraints(&vec![LAND_MASK; w * h]).unwrap();
+        s.set_class_targets(&targets);
+        solve(&mut s);
+        assert_eq!(s.status(), Status::Done);
+        assert!(s.is_consistent());
+        let cl = s.classes();
+        let hist: Vec<usize> = (0..7).map(|c| cl.iter().filter(|&&x| x == c).count()).collect();
+        eprintln!("strength {strength}: hist {hist:?} {:?}", s.stats);
+        s.classes().iter().filter(|&&c| c == MOUNTAIN).count() as f64 / (w * h) as f64
+    };
+    let off = mountain_share(0.0);
+    let on = mountain_share(2.0);
+    assert!(on > off * 2.0 && on > 0.1, "mountain share {off:.3} -> {on:.3}");
 }
 
 #[test]

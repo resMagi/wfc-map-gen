@@ -74,6 +74,18 @@ impl WfcGenerator {
         self.solver.set_constraints(allowed).map_err(|e| JsError::new(&e))
     }
 
+    /// Target share per class (negative = not regulated) and how strongly
+    /// to pull towards it (0 = off). Call before `reset`.
+    pub fn set_density(&mut self, targets: &[f64], strength: f64) {
+        self.solver.set_class_targets(targets);
+        self.solver.params_mut().density_strength = strength;
+    }
+
+    /// Collapsed cells per class.
+    pub fn class_counts(&self) -> Vec<u32> {
+        self.solver.class_counts().to_vec()
+    }
+
     /// Apply constraints and propagate. Must be called before `run`.
     pub fn reset(&mut self) -> Result<(), JsError> {
         self.solver.reset().map_err(|e| JsError::new(&e))
