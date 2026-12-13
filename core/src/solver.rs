@@ -1,0 +1,1012 @@
+//! The WFC solver.
+//!
+//! * Wave: one pattern bitset per output cell.
+//! * Propagation: arc consistency with bitsets (support of a cell in a
+//!   direction = OR of the adjacency rows of its patterns). Supports of large
+//!   domains are cached by content, because during setup thousands of cells
+//!   share the same domain (e.g. "any land pattern").
+//! * Observation: the cell with the lowest Shannon entropy is collapsed,
+//!   either alone or as part of a *chunk*: a rectangle copied in one go from
+//!   the sample. Chunk sizes are random between 1 and `chunk_max` cells per
+//!   side, controlled by `chunk_noise`. A chunk that does not fit is shrunk
+//!   until it does, down to a single cell.
+//! * Contradictions: chronological backtracking over a trail of domain
+//!   changes; if that does not make progress, a square region around the
+//!   contradiction is reset to its initial domains and re-solved
+//!   ("modifying in blocks"). The same mechanism powers `regenerate`, the
+//!   basis of the magic brush.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use crate::model::{Model, DX, DY, OPPOSITE};
+use crate::rng::Rng;
+
+#[derive(Clone, Debug)]
+pub struct Params {
+    /// Largest chunk edge in cells. 1 disables chunk collapse.
+    pub chunk_max: usize,
+    /// 0 = chunks always try `chunk_max`, 1 = edge sizes uniform in 1..=max.
+    pub chunk_noise: f64,
+    /// How strongly to avoid reusing the same area of the sample.
+    pub copy_penalty: f64,
+    /// Backtracks without progress before a local reset.
+    pub max_backtracks: usize,
+    /// Half-size of the square reset around a contradiction.
+    pub reset_radius: usize,
+    /// Local resets before the run is declared failed.
+    pub max_resets: usize,
+}
+
+impl Default for Params {
+    fn default() -> Self {
+        Params {
+            chunk_max: 6,
+            chunk_noise: 0.6,
+            copy_penalty: 1.0,
+            max_backtracks: 40,
+            reset_radius: 4,
+            max_resets: 400,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Status {
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Stats {
+    pub steps: u32,
+    pub backtracks: u32,
+    pub resets: u32,
+    pub chunks: u32,
+    pub chunk_cells: u32,
+    pub single_cells: u32,
+    /// Chunk placements rolled back because propagation failed.
+    pub chunk_fails: u32,
+    /// Constraint cells that had to be relaxed because they were unsatisfiable.
+    pub relaxed: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Rect {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Decision {
+    /// Trail length before this decision.
+    mark: usize,
+    cell: usize,
+    pattern: usize,
+    chunk: Option<Rect>,
+}
+
+const CACHE_MIN_COUNT: u32 = 48;
+const CACHE_MAX_ENTRIES: usize = 512;
+const MAX_DECISIONS: usize = 400;
+const CHUNK_TRIES: usize = 400;
+const CHUNK_CANDIDATES: usize = 6;
+
+pub struct Solver {
+    m: Rc<Model>,
+    pub w: usize,
+    pub h: usize,
+    wl: usize,
+    params: Params,
+    rng: Rng,
+
+    wave: Vec<u64>,
+    base: Vec<u64>,
+    count: Vec<u32>,
+    entropy: Vec<f64>,
+    undecided: usize,
+    allowed: Vec<u32>,
+
+    trail_cells: Vec<u32>,
+    trail_words: Vec<u64>,
+    decisions: Vec<Decision>,
+
+    queue: Vec<u32>,
+    in_queue: Vec<bool>,
+    /// Domain of each cell when it was last propagated. The difference to
+    /// the current domain is what was removed since, which is usually far
+    /// less than what is left.
+    last_prop: Vec<u64>,
+    /// Cell must be propagated from its whole domain (its domain grew).
+    full: Vec<bool>,
+    removed: Vec<u64>,
+    lost: Vec<u64>,
+    contradiction: Option<usize>,
+
+    sup: Vec<u64>,
+    sup_cache: HashMap<u64, (Vec<u64>, Vec<u64>)>,
+    candidates: Vec<u32>,
+
+    usage: Vec<u32>,
+    chunk_of: Vec<u32>,
+    next_chunk: u32,
+
+    best_progress: usize,
+    bt_since_progress: usize,
+    status: Status,
+    pub stats: Stats,
+}
+
+impl Solver {
+    pub fn new(model: Rc<Model>, w: usize, h: usize, seed: u64, params: Params) -> Solver {
+        let wl = model.wl;
+        let cells = w * h;
+        let usage = vec![0; model.src_w * model.src_h];
+        Solver {
+            w,
+            h,
+            wl,
+            params,
+            rng: Rng::new(seed),
+            wave: vec![0; cells * wl],
+            base: vec![0; cells * wl],
+            count: vec![0; cells],
+            entropy: vec![0.0; cells],
+            undecided: cells,
+            allowed: vec![0; cells],
+            trail_cells: Vec::new(),
+            trail_words: Vec::new(),
+            decisions: Vec::new(),
+            queue: Vec::new(),
+            in_queue: vec![false; cells],
+            last_prop: vec![0; cells * wl],
+            full: vec![false; cells],
+            removed: vec![0; wl],
+            lost: vec![0; wl],
+            contradiction: None,
+            sup: vec![0; 4 * wl],
+            sup_cache: HashMap::new(),
+            candidates: Vec::new(),
+            usage,
+            chunk_of: vec![0; cells],
+            next_chunk: 1,
+            best_progress: 0,
+            bt_since_progress: 0,
+            status: Status::Failed,
+            stats: Stats::default(),
+            m: model,
+        }
+    }
+
+    pub fn status(&self) -> Status {
+        self.status
+    }
+
+    pub fn undecided(&self) -> usize {
+        self.undecided
+    }
+
+    pub fn params_mut(&mut self) -> &mut Params {
+        &mut self.params
+    }
+
+    /// Per-cell allowed class bitmask (bit `c` = class `c` allowed, 0 = any).
+    pub fn set_constraints(&mut self, allowed: &[u32]) -> Result<(), String> {
+        if allowed.len() != self.w * self.h {
+            return Err(format!(
+                "constraints have {} cells, expected {}",
+                allowed.len(),
+                self.w * self.h
+            ));
+        }
+        self.allowed.copy_from_slice(allowed);
+        Ok(())
+    }
+
+    /// Initialise the wave from the constraints and propagate. Unsatisfiable
+    /// constraints are relaxed around the conflict (counted in
+    /// `stats.relaxed`) instead of failing outright.
+    pub fn reset(&mut self) -> Result<(), String> {
+        self.stats = Stats::default();
+        self.usage.iter_mut().for_each(|u| *u = 0);
+        self.chunk_of.iter_mut().for_each(|c| *c = 0);
+        self.next_chunk = 1;
+        let mut domain_cache: HashMap<u32, Vec<u64>> = HashMap::new();
+        for attempt in 0..200 {
+            for cell in 0..self.w * self.h {
+                let mask = self.allowed[cell];
+                let dom = domain_cache
+                    .entry(mask)
+                    .or_insert_with(|| self.m.patterns_for_classes(mask));
+                self.wave[cell * self.wl..(cell + 1) * self.wl].copy_from_slice(dom);
+            }
+            self.recount_all();
+            self.clear_history();
+            let mut empty = None;
+            for cell in 0..self.w * self.h {
+                if self.count[cell] == 0 {
+                    empty = Some(cell);
+                    break;
+                }
+                self.push_full(cell);
+            }
+            self.last_prop.copy_from_slice(&self.wave);
+            let ok = match empty {
+                Some(cell) => {
+                    self.contradiction = Some(cell);
+                    self.clear_queue();
+                    false
+                }
+                None => self.propagate(),
+            };
+            self.clear_history();
+            if ok {
+                self.base.copy_from_slice(&self.wave);
+                self.best_progress = self.progress();
+                self.bt_since_progress = 0;
+                self.status = if self.undecided == 0 { Status::Done } else { Status::Running };
+                return Ok(());
+            }
+            // Relax constraints around the conflict and try again.
+            let center = self.contradiction.take().unwrap_or(0);
+            let radius = 2 + attempt / 10;
+            self.for_square(center, radius, |s, cell| {
+                if s.allowed[cell] != 0 {
+                    s.allowed[cell] = 0;
+                    s.stats.relaxed += 1;
+                }
+            });
+        }
+        self.status = Status::Failed;
+        Err("constraints could not be satisfied".into())
+    }
+
+    /// Run up to `max_steps` observations.
+    pub fn run(&mut self, max_steps: usize) -> Status {
+        for _ in 0..max_steps {
+            if self.step() != Status::Running {
+                break;
+            }
+        }
+        self.status
+    }
+
+    pub fn step(&mut self) -> Status {
+        if self.status != Status::Running {
+            return self.status;
+        }
+        if self.decisions.is_empty() {
+            self.clear_history();
+        } else if self.decisions.len() > MAX_DECISIONS {
+            self.forget_old_decisions();
+        }
+        let Some(cell) = self.pick_cell() else {
+            self.status = Status::Done;
+            return self.status;
+        };
+        self.stats.steps += 1;
+
+        if self.params.chunk_max > 1 && self.try_chunk(cell) {
+            self.after_success();
+            return self.status;
+        }
+
+        let pattern = self.weighted_pick(cell);
+        let mark = self.trail_cells.len();
+        self.decisions.push(Decision { mark, cell, pattern, chunk: None });
+        self.set_single(cell, pattern);
+        self.push(cell);
+        if self.propagate() {
+            self.stats.single_cells += 1;
+            self.after_success();
+        } else {
+            self.backtrack();
+        }
+        if self.undecided == 0 && self.status == Status::Running {
+            self.status = Status::Done;
+        }
+        self.status
+    }
+
+    /// Re-open the cells where `mask[cell] != 0` and solve them again while
+    /// keeping everything else. Grows the region if the border makes it
+    /// unsolvable.
+    pub fn regenerate(&mut self, mask: &[u8]) {
+        let mut region: Vec<bool> = mask.iter().map(|&m| m != 0).collect();
+        if region.len() != self.w * self.h || !region.iter().any(|&r| r) {
+            return;
+        }
+        self.decisions.clear();
+        self.clear_history();
+        for _ in 0..6 {
+            if self.reopen(&region) {
+                self.finish_reset();
+                return;
+            }
+            region = self.dilate(&region, 2);
+        }
+        self.full_reset();
+    }
+
+    /// Class per cell: the class if collapsed, `128 + class` if the cell is
+    /// open but every remaining pattern has the same class, 255 otherwise.
+    pub fn classes(&self) -> Vec<u8> {
+        let wl = self.wl;
+        (0..self.w * self.h)
+            .map(|cell| {
+                let dom = &self.wave[cell * wl..(cell + 1) * wl];
+                if self.count[cell] == 1 {
+                    return self.m.class_of[first_bit(dom)];
+                }
+                let mut found = 255u8;
+                for c in 0..self.m.num_classes {
+                    let bits = &self.m.class_bits[c * wl..(c + 1) * wl];
+                    if dom.iter().zip(bits).any(|(a, b)| a & b != 0) {
+                        if found != 255 {
+                            return 255;
+                        }
+                        found = c as u8;
+                    }
+                }
+                if found == 255 {
+                    255
+                } else {
+                    128 + found
+                }
+            })
+            .collect()
+    }
+
+    /// Chunk id per cell (0 = collapsed on its own or still open).
+    pub fn chunks(&self) -> &[u32] {
+        &self.chunk_of
+    }
+
+    /// Pattern id of a collapsed cell.
+    pub fn pattern_at(&self, cell: usize) -> Option<usize> {
+        (self.count[cell] == 1).then(|| first_bit(&self.wave[cell * self.wl..(cell + 1) * self.wl]))
+    }
+
+    // ------------------------------------------------------------------
+    // Observation
+
+    fn pick_cell(&mut self) -> Option<usize> {
+        if self.undecided == 0 {
+            return None;
+        }
+        let mut best = None;
+        let mut best_h = f64::MAX;
+        for cell in 0..self.w * self.h {
+            if self.count[cell] > 1 {
+                let h = self.entropy[cell] + self.rng.f64() * 1e-3;
+                if h < best_h {
+                    best_h = h;
+                    best = Some(cell);
+                }
+            }
+        }
+        best
+    }
+
+    fn weighted_pick(&mut self, cell: usize) -> usize {
+        let dom = &self.wave[cell * self.wl..(cell + 1) * self.wl];
+        let total: f64 = BitIter::new(dom).map(|p| self.m.weights[p]).sum();
+        let mut r = self.rng.f64() * total;
+        let mut last = 0;
+        for p in BitIter::new(dom) {
+            r -= self.m.weights[p];
+            last = p;
+            if r <= 0.0 {
+                return p;
+            }
+        }
+        last
+    }
+
+    fn chunk_edge(&mut self) -> usize {
+        let max = self.params.chunk_max.max(1) as f64;
+        let noise = self.params.chunk_noise.clamp(0.0, 1.0);
+        let shrink = noise * self.rng.f64() * (max - 1.0);
+        (max - shrink).round().max(1.0) as usize
+    }
+
+    fn try_chunk(&mut self, cell: usize) -> bool {
+        let (cx, cy) = (cell % self.w, cell / self.w);
+        let mut rw = self.chunk_edge().min(self.w).min(self.m.src_w);
+        let mut rh = self.chunk_edge().min(self.h).min(self.m.src_h);
+        while rw * rh > 1 {
+            if let Some((rect, sx, sy)) = self.find_source(cx, cy, rw, rh) {
+                let mark = self.trail_cells.len();
+                for j in 0..rect.h {
+                    for i in 0..rect.w {
+                        let c = rect.x + i + (rect.y + j) * self.w;
+                        let pat = self.m.src_pat[sx + i + (sy + j) * self.m.src_w] as usize;
+                        if self.count[c] != 1 {
+                            self.set_single(c, pat);
+                        }
+                        self.push(c);
+                    }
+                }
+                if self.propagate() {
+                    let pattern = self.pattern_at(cell).unwrap_or(0);
+                    self.decisions.push(Decision { mark, cell, pattern, chunk: Some(rect) });
+                    let id = self.next_chunk;
+                    self.next_chunk += 1;
+                    for j in 0..rect.h {
+                        for i in 0..rect.w {
+                            self.chunk_of[rect.x + i + (rect.y + j) * self.w] = id;
+                            self.usage[sx + i + (sy + j) * self.m.src_w] += 1;
+                        }
+                    }
+                    self.stats.chunks += 1;
+                    self.stats.chunk_cells += (rect.w * rect.h) as u32;
+                    return true;
+                }
+                self.undo(mark);
+                self.contradiction = None;
+                self.stats.chunk_fails += 1;
+            }
+            if rw >= rh && rw > 1 {
+                rw /= 2;
+            } else {
+                rh = (rh / 2).max(1);
+            }
+        }
+        false
+    }
+
+    /// Find a placement of a `rw x rh` rectangle containing `(cx, cy)` and a
+    /// source origin whose patterns are all still allowed in the wave.
+    fn find_source(&mut self, cx: usize, cy: usize, rw: usize, rh: usize) -> Option<(Rect, usize, usize)> {
+        let ox = (cx as isize - self.rng.below(rw) as isize).clamp(0, (self.w - rw) as isize) as usize;
+        let oy = (cy as isize - self.rng.below(rh) as isize).clamp(0, (self.h - rh) as isize) as usize;
+        let rect = Rect { x: ox, y: oy, w: rw, h: rh };
+        let (ax, ay) = (cx - ox, cy - oy);
+        let anchor = cx + cy * self.w;
+        let wl = self.wl;
+        let m = Rc::clone(&self.m);
+
+        let mut candidates = std::mem::take(&mut self.candidates);
+        candidates.clear();
+        for p in BitIter::new(&self.wave[anchor * wl..(anchor + 1) * wl]) {
+            candidates.extend_from_slice(&m.positions_of[p]);
+        }
+        let mut found: Vec<(f64, usize, usize)> = Vec::new();
+        if !candidates.is_empty() {
+            for _ in 0..CHUNK_TRIES.min(candidates.len() * 2) {
+                let q = candidates[self.rng.below(candidates.len())] as usize;
+                let (qx, qy) = (q % m.src_w, q / m.src_w);
+                if qx < ax || qy < ay {
+                    continue;
+                }
+                let (sx, sy) = (qx - ax, qy - ay);
+                if sx + rw > m.src_w || sy + rh > m.src_h {
+                    continue;
+                }
+                if !self.source_fits(&m, rect, sx, sy) {
+                    continue;
+                }
+                let mut used = 0u32;
+                for j in 0..rh {
+                    for i in 0..rw {
+                        used += self.usage[sx + i + (sy + j) * m.src_w];
+                    }
+                }
+                // Prefer sources whose surroundings also fit the cells around
+                // the rectangle: that predicts whether the chunk will
+                // propagate cleanly (adjacency alone misses diagonal effects).
+                let ring_misfit = self.ring_misfit(&m, rect, sx, sy);
+                let score = ring_misfit * 4.0
+                    + used as f64 / (rw * rh) as f64 * self.params.copy_penalty
+                    + self.rng.f64() * 0.5;
+                found.push((score, sx, sy));
+                if found.len() >= CHUNK_CANDIDATES {
+                    break;
+                }
+            }
+        }
+        self.candidates = candidates;
+        found
+            .into_iter()
+            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+            .map(|(_, sx, sy)| (rect, sx, sy))
+    }
+
+    /// Fraction of the in-bounds ring around `rect` whose source pattern
+    /// (from the same offset around `sx, sy`) is not allowed in the wave.
+    fn ring_misfit(&self, m: &Model, rect: Rect, sx: usize, sy: usize) -> f64 {
+        let wl = self.wl;
+        let (mut total, mut bad) = (0u32, 0u32);
+        let (x0, y0) = (rect.x as isize - 1, rect.y as isize - 1);
+        for j in -1..=rect.h as isize {
+            for i in -1..=rect.w as isize {
+                if i >= 0 && j >= 0 && i < rect.w as isize && j < rect.h as isize {
+                    continue;
+                }
+                let (gx, gy) = (x0 + 1 + i, y0 + 1 + j);
+                if gx < 0 || gy < 0 || gx >= self.w as isize || gy >= self.h as isize {
+                    continue;
+                }
+                let cell = gx as usize + gy as usize * self.w;
+                total += 1;
+                let (qx, qy) = (sx as isize + i, sy as isize + j);
+                if qx < 0 || qy < 0 || qx >= m.src_w as isize || qy >= m.src_h as isize {
+                    bad += 1;
+                    continue;
+                }
+                let pat = m.src_pat[qx as usize + qy as usize * m.src_w] as usize;
+                if self.wave[cell * wl + pat / 64] >> (pat % 64) & 1 == 0 {
+                    bad += 1;
+                }
+            }
+        }
+        if total == 0 {
+            0.0
+        } else {
+            bad as f64 / total as f64
+        }
+    }
+
+    fn source_fits(&self, m: &Model, rect: Rect, sx: usize, sy: usize) -> bool {
+        let wl = self.wl;
+        for j in 0..rect.h {
+            for i in 0..rect.w {
+                let pat = m.src_pat[sx + i + (sy + j) * m.src_w] as usize;
+                let cell = rect.x + i + (rect.y + j) * self.w;
+                if self.wave[cell * wl + pat / 64] >> (pat % 64) & 1 == 0 {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    // ------------------------------------------------------------------
+    // Contradictions
+
+    fn after_success(&mut self) {
+        let progress = self.progress();
+        if progress > self.best_progress {
+            self.best_progress = progress;
+            self.bt_since_progress = 0;
+        }
+        if self.undecided == 0 {
+            self.status = Status::Done;
+        }
+    }
+
+    fn backtrack(&mut self) {
+        loop {
+            self.stats.backtracks += 1;
+            self.bt_since_progress += 1;
+            let contradiction = self.contradiction.take();
+            if self.bt_since_progress > self.params.max_backtracks || self.decisions.is_empty() {
+                let center = contradiction
+                    .or(self.decisions.last().map(|d| d.cell))
+                    .unwrap_or(0);
+                self.local_reset(center);
+                return;
+            }
+            let d = self.decisions.pop().unwrap();
+            self.undo(d.mark);
+            if let Some(rect) = d.chunk {
+                for j in 0..rect.h {
+                    for i in 0..rect.w {
+                        self.chunk_of[rect.x + i + (rect.y + j) * self.w] = 0;
+                    }
+                }
+            }
+            if self.ban(d.cell, d.pattern) && self.propagate() {
+                return;
+            }
+        }
+    }
+
+    fn local_reset(&mut self, center: usize) {
+        self.stats.resets += 1;
+        self.decisions.clear();
+        self.clear_history();
+        let mut radius = self.params.reset_radius.max(1);
+        loop {
+            let mut region = vec![false; self.w * self.h];
+            self.for_square(center, radius, |_, cell| region[cell] = true);
+            if self.reopen(&region) {
+                break;
+            }
+            radius *= 2;
+            if radius > self.w.max(self.h) {
+                self.full_reset();
+                break;
+            }
+        }
+        self.finish_reset();
+        if self.stats.resets as usize > self.params.max_resets {
+            self.status = Status::Failed;
+        }
+    }
+
+    /// Reset `region` to its initial domains and propagate from it and its
+    /// border. Rolls back and returns false on contradiction.
+    fn reopen(&mut self, region: &[bool]) -> bool {
+        self.clear_history();
+        let wl = self.wl;
+        for cell in 0..self.w * self.h {
+            if !region[cell] {
+                continue;
+            }
+            self.record(cell);
+            self.wave[cell * wl..(cell + 1) * wl].copy_from_slice(&self.base[cell * wl..(cell + 1) * wl]);
+            self.update_cell(cell);
+            self.chunk_of[cell] = 0;
+        }
+        for cell in 0..self.w * self.h {
+            if region[cell] {
+                self.push_full(cell);
+                for d in 0..4 {
+                    if let Some(nb) = self.neighbor(cell, d) {
+                        if !region[nb] {
+                            self.push_full(nb);
+                        }
+                    }
+                }
+            }
+        }
+        if self.propagate() {
+            self.clear_history();
+            true
+        } else {
+            self.undo(0);
+            self.contradiction = None;
+            false
+        }
+    }
+
+    fn full_reset(&mut self) {
+        self.wave.copy_from_slice(&self.base);
+        self.last_prop.copy_from_slice(&self.base);
+        self.recount_all();
+        self.chunk_of.iter_mut().for_each(|c| *c = 0);
+        self.clear_history();
+    }
+
+    fn finish_reset(&mut self) {
+        self.decisions.clear();
+        self.clear_history();
+        self.best_progress = self.progress();
+        self.bt_since_progress = 0;
+        self.status = if self.undecided == 0 { Status::Done } else { Status::Running };
+    }
+
+    fn forget_old_decisions(&mut self) {
+        let keep_from = self.decisions.len() / 2;
+        let cut = self.decisions[keep_from].mark;
+        self.decisions.drain(..keep_from);
+        for d in self.decisions.iter_mut() {
+            d.mark -= cut;
+        }
+        self.trail_cells.drain(..cut);
+        self.trail_words.drain(..cut * self.wl);
+    }
+
+    // ------------------------------------------------------------------
+    // Propagation
+
+    fn propagate(&mut self) -> bool {
+        let wl = self.wl;
+        while let Some(c) = self.queue.pop() {
+            let c = c as usize;
+            self.in_queue[c] = false;
+            let mut n_removed = 0u32;
+            for k in 0..wl {
+                let r = self.last_prop[c * wl + k] & !self.wave[c * wl + k];
+                self.removed[k] = r;
+                n_removed += r.count_ones();
+            }
+            let by_support = self.full[c] || n_removed >= self.count[c];
+            self.full[c] = false;
+            self.last_prop[c * wl..(c + 1) * wl].copy_from_slice(&self.wave[c * wl..(c + 1) * wl]);
+            if n_removed == 0 && !by_support {
+                continue;
+            }
+            if by_support {
+                self.compute_supports(c);
+            }
+            for d in 0..4 {
+                let Some(nb) = self.neighbor(c, d) else { continue };
+                if by_support {
+                    // lost = dom(nb) & !support
+                    for k in 0..wl {
+                        self.lost[k] = self.wave[nb * wl + k] & !self.sup[d * wl + k];
+                    }
+                } else {
+                    self.lost_by_removal(c, nb, d);
+                }
+                if self.lost.iter().all(|&l| l == 0) {
+                    continue;
+                }
+                self.record(nb);
+                let mut any = 0u64;
+                for k in 0..wl {
+                    self.wave[nb * wl + k] &= !self.lost[k];
+                    any |= self.wave[nb * wl + k];
+                }
+                self.update_cell(nb);
+                if any == 0 {
+                    self.contradiction = Some(nb);
+                    self.clear_queue();
+                    return false;
+                }
+                self.push(nb);
+            }
+        }
+        true
+    }
+
+    /// Patterns of `nb` (at direction `d` of `c`) that lost their last
+    /// support in `c` because of the patterns in `self.removed`.
+    fn lost_by_removal(&mut self, c: usize, nb: usize, d: usize) {
+        let wl = self.wl;
+        let m = &self.m;
+        // candidates: patterns of nb that were supported by a removed pattern
+        self.lost.iter_mut().for_each(|l| *l = 0);
+        for r in BitIter::new(&self.removed) {
+            let row = m.prop_row(d, r);
+            for k in 0..wl {
+                self.lost[k] |= row[k];
+            }
+        }
+        let dom_c = &self.wave[c * wl..(c + 1) * wl];
+        let opp = OPPOSITE[d];
+        for k in 0..wl {
+            let mut cand = self.lost[k] & self.wave[nb * wl + k];
+            let mut keep_lost = 0u64;
+            while cand != 0 {
+                let b = cand.trailing_zeros() as usize;
+                cand &= cand - 1;
+                let q = k * 64 + b;
+                let back = m.prop_row(opp, q);
+                if !back.iter().zip(dom_c).any(|(a, b)| a & b != 0) {
+                    keep_lost |= 1 << b;
+                }
+            }
+            self.lost[k] = keep_lost;
+        }
+    }
+
+    fn compute_supports(&mut self, c: usize) {
+        let wl = self.wl;
+        let dom = &self.wave[c * wl..(c + 1) * wl];
+        let use_cache = self.count[c] >= CACHE_MIN_COUNT;
+        let key = if use_cache { hash_words(dom) } else { 0 };
+        if use_cache {
+            if let Some((d, s)) = self.sup_cache.get(&key) {
+                if d.as_slice() == dom {
+                    self.sup.copy_from_slice(s);
+                    return;
+                }
+            }
+        }
+        self.sup.iter_mut().for_each(|s| *s = 0);
+        let p_count = self.m.p;
+        for p in BitIter::new(dom) {
+            for d in 0..4 {
+                let row = (d * p_count + p) * wl;
+                for k in 0..wl {
+                    self.sup[d * wl + k] |= self.m.prop[row + k];
+                }
+            }
+        }
+        if use_cache {
+            if self.sup_cache.len() >= CACHE_MAX_ENTRIES {
+                self.sup_cache.clear();
+            }
+            self.sup_cache.insert(key, (dom.to_vec(), self.sup.clone()));
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Cell state helpers
+
+    fn set_single(&mut self, cell: usize, pattern: usize) {
+        self.record(cell);
+        let wl = self.wl;
+        self.wave[cell * wl..(cell + 1) * wl].iter_mut().for_each(|w| *w = 0);
+        self.wave[cell * wl + pattern / 64] = 1 << (pattern % 64);
+        self.update_cell(cell);
+    }
+
+    fn ban(&mut self, cell: usize, pattern: usize) -> bool {
+        let wl = self.wl;
+        if self.wave[cell * wl + pattern / 64] >> (pattern % 64) & 1 == 0 {
+            return true;
+        }
+        self.record(cell);
+        self.wave[cell * wl + pattern / 64] &= !(1 << (pattern % 64));
+        self.update_cell(cell);
+        if self.count[cell] == 0 {
+            self.contradiction = Some(cell);
+            return false;
+        }
+        self.push(cell);
+        true
+    }
+
+    fn record(&mut self, cell: usize) {
+        let wl = self.wl;
+        self.trail_cells.push(cell as u32);
+        self.trail_words.extend_from_slice(&self.wave[cell * wl..(cell + 1) * wl]);
+    }
+
+    fn undo(&mut self, mark: usize) {
+        let wl = self.wl;
+        while self.trail_cells.len() > mark {
+            let cell = self.trail_cells.pop().unwrap() as usize;
+            let start = self.trail_words.len() - wl;
+            self.wave[cell * wl..(cell + 1) * wl].copy_from_slice(&self.trail_words[start..]);
+            self.last_prop[cell * wl..(cell + 1) * wl].copy_from_slice(&self.trail_words[start..]);
+            self.trail_words.truncate(start);
+            self.update_cell(cell);
+        }
+    }
+
+    fn clear_history(&mut self) {
+        self.trail_cells.clear();
+        self.trail_words.clear();
+    }
+
+    /// Recompute count/entropy of a cell after its domain changed.
+    fn update_cell(&mut self, cell: usize) {
+        let wl = self.wl;
+        let dom = &self.wave[cell * wl..(cell + 1) * wl];
+        let before = self.count[cell];
+        let count: u32 = dom.iter().map(|w| w.count_ones()).sum();
+        if before > 1 && count <= 1 {
+            self.undecided -= 1;
+        } else if before <= 1 && count > 1 {
+            self.undecided += 1;
+        }
+        self.count[cell] = count;
+        if count > 1 {
+            let (mut sw, mut swlw) = (0.0, 0.0);
+            for p in BitIter::new(dom) {
+                sw += self.m.weights[p];
+                swlw += self.m.weight_log_weights[p];
+            }
+            self.entropy[cell] = sw.ln() - swlw / sw;
+        }
+    }
+
+    fn recount_all(&mut self) {
+        self.count.iter_mut().for_each(|c| *c = 2);
+        self.undecided = self.w * self.h;
+        for cell in 0..self.w * self.h {
+            self.update_cell(cell);
+        }
+    }
+
+    fn progress(&self) -> usize {
+        self.w * self.h - self.undecided
+    }
+
+    fn push(&mut self, cell: usize) {
+        if !self.in_queue[cell] {
+            self.in_queue[cell] = true;
+            self.queue.push(cell as u32);
+        }
+    }
+
+    fn push_full(&mut self, cell: usize) {
+        self.full[cell] = true;
+        self.push(cell);
+    }
+
+    fn clear_queue(&mut self) {
+        for &c in &self.queue {
+            self.in_queue[c as usize] = false;
+            self.full[c as usize] = false;
+        }
+        self.queue.clear();
+    }
+
+    fn neighbor(&self, cell: usize, d: usize) -> Option<usize> {
+        let x = (cell % self.w) as i32 + DX[d];
+        let y = (cell / self.w) as i32 + DY[d];
+        (x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h)
+            .then(|| x as usize + y as usize * self.w)
+    }
+
+    fn for_square(&mut self, center: usize, radius: usize, mut f: impl FnMut(&mut Self, usize)) {
+        let (cx, cy) = ((center % self.w) as isize, (center / self.w) as isize);
+        let r = radius as isize;
+        for y in (cy - r).max(0)..=(cy + r).min(self.h as isize - 1) {
+            for x in (cx - r).max(0)..=(cx + r).min(self.w as isize - 1) {
+                f(self, x as usize + y as usize * self.w);
+            }
+        }
+    }
+
+    fn dilate(&self, region: &[bool], steps: usize) -> Vec<bool> {
+        let mut cur = region.to_vec();
+        for _ in 0..steps {
+            let mut next = cur.clone();
+            for cell in 0..cur.len() {
+                if cur[cell] {
+                    for d in 0..4 {
+                        if let Some(nb) = self.neighbor(cell, d) {
+                            next[nb] = true;
+                        }
+                    }
+                }
+            }
+            cur = next;
+        }
+        cur
+    }
+
+    /// Check that every pair of adjacent collapsed cells is compatible.
+    pub fn is_consistent(&self) -> bool {
+        for cell in 0..self.w * self.h {
+            let Some(a) = self.pattern_at(cell) else { continue };
+            for d in 0..4 {
+                if let Some(nb) = self.neighbor(cell, d) {
+                    if let Some(b) = self.pattern_at(nb) {
+                        if self.m.prop_row(d, a)[b / 64] >> (b % 64) & 1 == 0 {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+fn first_bit(words: &[u64]) -> usize {
+    for (k, &w) in words.iter().enumerate() {
+        if w != 0 {
+            return k * 64 + w.trailing_zeros() as usize;
+        }
+    }
+    0
+}
+
+fn hash_words(words: &[u64]) -> u64 {
+    let mut h = 0xCBF2_9CE4_8422_2325u64;
+    for &w in words {
+        h = (h ^ w).wrapping_mul(0x100_0000_01B3).rotate_left(17);
+    }
+    h
+}
+
+struct BitIter<'a> {
+    words: &'a [u64],
+    k: usize,
+    cur: u64,
+}
+
+impl<'a> BitIter<'a> {
+    fn new(words: &'a [u64]) -> Self {
+        BitIter { words, k: 0, cur: words.first().copied().unwrap_or(0) }
+    }
+}
+
+impl Iterator for BitIter<'_> {
+    type Item = usize;
+    fn next(&mut self) -> Option<usize> {
+        loop {
+            if self.cur != 0 {
+                let b = self.cur.trailing_zeros() as usize;
+                self.cur &= self.cur - 1;
+                return Some(self.k * 64 + b);
+            }
+            self.k += 1;
+            if self.k >= self.words.len() {
+                return None;
+            }
+            self.cur = self.words[self.k];
+        }
+    }
+}

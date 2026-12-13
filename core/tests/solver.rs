@@ -1,0 +1,155 @@
+use std::rc::Rc;
+use std::time::Instant;
+
+use wfc_core::model::Model;
+use wfc_core::solver::{Params, Solver, Status};
+use wfc_core::terrain::{self, LAND_MASK, WATER_MASK};
+
+fn model(n: usize) -> Rc<Model> {
+    let sample = terrain::sample_map(96, 96, 7);
+    Rc::new(Model::from_sample(&sample, 96, 96, n, false, 1).unwrap())
+}
+
+fn solve(s: &mut Solver) {
+    s.reset().unwrap();
+    let mut guard = 0;
+    while s.run(1000) == Status::Running {
+        guard += 1;
+        assert!(guard < 1000, "solver did not finish");
+    }
+}
+
+#[test]
+fn unconstrained_run_completes_consistently() {
+    let m = model(3);
+    let params = Params { chunk_max: 1, ..Params::default() };
+    let mut s = Solver::new(m, 48, 32, 1, params);
+    s.set_constraints(&vec![0; 48 * 32]).unwrap();
+    solve(&mut s);
+    assert_eq!(s.status(), Status::Done);
+    assert!(s.is_consistent());
+    assert!(s.classes().iter().all(|&c| c < 7));
+}
+
+#[test]
+fn chunk_collapse_is_used_and_consistent() {
+    let m = model(3);
+    let mut s = Solver::new(m, 64, 48, 2, Params::default());
+    s.set_constraints(&vec![0; 64 * 48]).unwrap();
+    solve(&mut s);
+    assert_eq!(s.status(), Status::Done);
+    assert!(s.is_consistent());
+    assert!(s.stats.chunks > 0);
+    assert!(s.stats.chunk_cells > s.stats.single_cells, "{:?}", s.stats);
+}
+
+#[test]
+fn island_mask_gives_closed_island() {
+    let (w, h) = (64, 48);
+    let m = model(3);
+    // ellipse of land, water elsewhere, 1-cell free band at the coast
+    let mut allowed = vec![0u32; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let dx = (x as f64 - 32.0) / 20.0;
+            let dy = (y as f64 - 24.0) / 14.0;
+            let d = (dx * dx + dy * dy).sqrt();
+            allowed[x + y * w] = if d < 0.92 { LAND_MASK } else if d > 1.08 { WATER_MASK } else { 0 };
+        }
+    }
+    let mut s = Solver::new(m, w, h, 3, Params::default());
+    s.set_constraints(&allowed).unwrap();
+    solve(&mut s);
+    assert_eq!(s.status(), Status::Done);
+    assert!(s.is_consistent());
+    let classes = s.classes();
+    for i in 0..w * h {
+        let class_bit = 1u32 << classes[i];
+        if allowed[i] != 0 {
+            assert!(allowed[i] & class_bit != 0, "cell {i} violates its constraint");
+        }
+    }
+    // land never touches the map border -> island is closed
+    for i in 0..w * h {
+        let (x, y) = (i % w, i / w);
+        if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
+            assert!(WATER_MASK & (1 << classes[i]) != 0);
+        }
+    }
+}
+
+#[test]
+fn regenerate_keeps_outside_cells() {
+    let (w, h) = (48, 32);
+    let m = model(3);
+    let mut s = Solver::new(m, w, h, 4, Params::default());
+    s.set_constraints(&vec![0; w * h]).unwrap();
+    solve(&mut s);
+    let before = s.classes();
+    let mut mask = vec![0u8; w * h];
+    for y in 10..20 {
+        for x in 15..30 {
+            mask[x + y * w] = 1;
+        }
+    }
+    s.regenerate(&mask);
+    while s.run(1000) == Status::Running {}
+    assert_eq!(s.status(), Status::Done);
+    assert!(s.is_consistent());
+    let after = s.classes();
+    // everything well outside the (possibly grown) region is untouched
+    for y in 0..h {
+        for x in 0..w {
+            if !(5..25).contains(&y) || !(10..35).contains(&x) {
+                assert_eq!(before[x + y * w], after[x + y * w]);
+            }
+        }
+    }
+}
+
+#[test]
+fn same_seed_same_map() {
+    let m = model(3);
+    let mut a = Solver::new(Rc::clone(&m), 40, 30, 11, Params::default());
+    let mut b = Solver::new(m, 40, 30, 11, Params::default());
+    for s in [&mut a, &mut b] {
+        s.set_constraints(&vec![0; 40 * 30]).unwrap();
+        solve(s);
+    }
+    assert_eq!(a.classes(), b.classes());
+}
+
+#[test]
+#[ignore]
+fn bench_large_map() {
+    for n in [2, 3] {
+        let t = Instant::now();
+        let m = model(n);
+        println!("N={n}: {} patterns, model {:?}", m.p, t.elapsed());
+        for chunk_max in [1, 6] {
+            let (w, h) = (160, 100);
+            let mask = terrain::land_mask(w, h, 5, 0.4);
+            let allowed: Vec<u32> = (0..w * h)
+                .map(|i| {
+                    let (x, y) = (i % w, i / w);
+                    let near_coast = (x.saturating_sub(1)..(x + 2).min(w))
+                        .any(|xx| (y.saturating_sub(1)..(y + 2).min(h)).any(|yy| mask[xx + yy * w] != mask[i]));
+                    if near_coast { 0 } else if mask[i] == 1 { LAND_MASK } else { WATER_MASK }
+                })
+                .collect();
+            let t = Instant::now();
+            let params = Params { chunk_max, ..Params::default() };
+            let mut s = Solver::new(Rc::clone(&m), w, h, 9, params);
+            s.set_constraints(&allowed).unwrap();
+            s.reset().unwrap();
+            let setup = t.elapsed();
+            while s.run(1000) == Status::Running {}
+            println!(
+                "  chunk_max={chunk_max}: setup {setup:?}, total {:?}, {:?}, consistent={}",
+                t.elapsed(),
+                s.stats,
+                s.is_consistent()
+            );
+        }
+    }
+}
