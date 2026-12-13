@@ -1,0 +1,586 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import { buildConstraints, dilate, fillOutline, stampLine, type Point } from "./constraints";
+import type { FromWorker, RunState, Stats, ToWorker } from "./protocol";
+import { classesToImage, renderMap } from "./render";
+import { Paint } from "./terrain";
+
+type Tool = "land" | "water" | "mountain" | "forest" | "erase" | "island" | "lake" | "magic";
+
+const TOOLS: { id: Tool; label: string; hint: string }[] = [
+  { id: "island", label: "Island outline", hint: "Draw a ring – it is closed and filled with land" },
+  { id: "lake", label: "Lake outline", hint: "Draw a ring – it is closed and filled with water" },
+  { id: "land", label: "Land", hint: "Brush: force land" },
+  { id: "water", label: "Water", hint: "Brush: force water" },
+  { id: "mountain", label: "Mountains", hint: "Brush: hills or mountains" },
+  { id: "forest", label: "Forest", hint: "Brush: forest" },
+  { id: "erase", label: "Eraser", hint: "Brush: remove constraints" },
+  { id: "magic", label: "Magic reroll", hint: "Brush over a generated map to regenerate that area" },
+];
+
+const BRUSH_PAINT: Partial<Record<Tool, number>> = {
+  land: Paint.Land,
+  water: Paint.Water,
+  mountain: Paint.Mountain,
+  forest: Paint.Forest,
+  erase: Paint.None,
+};
+
+interface Settings {
+  width: number;
+  height: number;
+  cellPx: number;
+  patternSize: number;
+  sampleSeed: number;
+  chunkMax: number;
+  chunkNoise: number;
+  copyPenalty: number;
+  slack: number;
+  deepWater: number;
+  unpaintedIsWater: boolean;
+  speed: number;
+  seed: number;
+  landRatio: number;
+}
+
+const DEFAULTS: Settings = {
+  width: 128,
+  height: 80,
+  cellPx: 7,
+  patternSize: 3,
+  sampleSeed: 7,
+  chunkMax: 6,
+  chunkNoise: 0.6,
+  copyPenalty: 1,
+  slack: 1,
+  deepWater: 6,
+  unpaintedIsWater: true,
+  speed: 0,
+  seed: 1,
+  landRatio: 0.38,
+};
+
+const randomSeed = () => Math.floor(Math.random() * 1_000_000);
+
+export default function App() {
+  const [settings, setSettings] = useState<Settings>({ ...DEFAULTS, seed: randomSeed() });
+  const set = <K extends keyof Settings>(key: K, value: Settings[K]) => setSettings((s) => ({ ...s, [key]: value }));
+  const { width, height } = settings;
+
+  const [tool, setTool] = useState<Tool>("island");
+  const [brush, setBrush] = useState(3);
+  const [showPaint, setShowPaint] = useState(true);
+  const [showChunks, setShowChunks] = useState(false);
+  const [showSymbols, setShowSymbols] = useState(true);
+
+  const [workerReady, setWorkerReady] = useState(false);
+  const [modelInfo, setModelInfo] = useState<{ patterns: number; ms: number } | null>(null);
+  const [sample, setSample] = useState<{ data: Uint8Array; size: number } | null>(null);
+  const [classes, setClasses] = useState<Uint8Array | null>(null);
+  const [chunks, setChunks] = useState<Uint32Array | null>(null);
+  const [stats, setStats] = useState<Stats | null>(null);
+  const [runState, setRunState] = useState<RunState | "idle">("idle");
+  const [elapsed, setElapsed] = useState(0);
+  const [error, setError] = useState<string | null>(null);
+
+  const paint = useRef(new Uint8Array(width * height));
+  const magic = useRef<Uint8Array | null>(null);
+  const [paintVersion, setPaintVersion] = useState(0);
+  const lasso = useRef<Point[] | null>(null);
+  const lastPoint = useRef<Point | null>(null);
+
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const sampleRef = useRef<HTMLCanvasElement>(null);
+  const worker = useRef<Worker | null>(null);
+  const runId = useRef(0);
+  const pendingRandom = useRef(false);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+
+  const send = (msg: ToWorker, transfer: Transferable[] = []) => worker.current?.postMessage(msg, transfer);
+
+  const generate = useCallback(() => {
+    const s = settingsRef.current;
+    const allowed = buildConstraints(paint.current, s, s.slack, s.unpaintedIsWater, s.deepWater);
+    runId.current += 1;
+    setError(null);
+    setRunState("running");
+    send(
+      {
+        type: "generate",
+        id: runId.current,
+        allowed,
+        config: {
+          width: s.width,
+          height: s.height,
+          seed: s.seed,
+          chunkMax: s.chunkMax,
+          chunkNoise: s.chunkNoise,
+          copyPenalty: s.copyPenalty,
+          stepsPerFrame: s.speed,
+        },
+      },
+      [allowed.buffer],
+    );
+  }, []);
+
+  // Worker lifecycle
+  useEffect(() => {
+    const w = new Worker(new URL("./wfc.worker.ts", import.meta.url), { type: "module" });
+    worker.current = w;
+    w.onmessage = (e: MessageEvent<FromWorker>) => {
+      const msg = e.data;
+      switch (msg.type) {
+        case "ready":
+          setWorkerReady(true);
+          break;
+        case "model":
+          setModelInfo({ patterns: msg.patternCount, ms: msg.ms });
+          setSample({ data: msg.sample, size: msg.sampleSize });
+          break;
+        case "progress":
+          if (msg.id !== runId.current) break;
+          setClasses(msg.classes);
+          setChunks(msg.chunks);
+          setStats(msg.stats);
+          setRunState(msg.state);
+          setElapsed(msg.ms);
+          break;
+        case "landMask": {
+          const p = new Uint8Array(msg.mask.length);
+          msg.mask.forEach((v, i) => (p[i] = v ? Paint.Land : Paint.Water));
+          paint.current = p;
+          setPaintVersion((v) => v + 1);
+          if (pendingRandom.current) {
+            pendingRandom.current = false;
+            generate();
+          }
+          break;
+        }
+        case "error":
+          setError(msg.message);
+          setRunState("failed");
+          break;
+      }
+    };
+    return () => w.terminate();
+  }, [generate]);
+
+  // (Re)build the model when its inputs change
+  useEffect(() => {
+    if (!workerReady) return;
+    setModelInfo(null);
+    send({
+      type: "model",
+      config: { patternSize: settings.patternSize, sampleSeed: settings.sampleSeed, sampleSize: 96 },
+    });
+  }, [workerReady, settings.patternSize, settings.sampleSeed]);
+
+  // Resize the paint layer with the map
+  useEffect(() => {
+    if (paint.current.length !== width * height) {
+      paint.current = new Uint8Array(width * height);
+      setClasses(null);
+      setChunks(null);
+      setStats(null);
+      setRunState("idle");
+      setPaintVersion((v) => v + 1);
+    }
+  }, [width, height]);
+
+  const draw = useCallback(() => {
+    const ctx = canvasRef.current?.getContext("2d");
+    if (!ctx) return;
+    const sized = classes && classes.length === width * height;
+    renderMap(
+      ctx,
+      {
+        width,
+        height,
+        classes: sized ? classes : null,
+        chunks: sized ? chunks : null,
+        paint: paint.current,
+        magic: magic.current,
+      },
+      { cellPx: settings.cellPx, showPaint, showChunks, showSymbols: showSymbols && runState === "done" },
+    );
+    const pts = lasso.current;
+    if (pts && pts.length > 1) {
+      const px = settings.cellPx;
+      ctx.strokeStyle = tool === "lake" ? "#1d4f91" : "#7a4b12";
+      ctx.lineWidth = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.beginPath();
+      ctx.moveTo(pts[0].x * px, pts[0].y * px);
+      for (const p of pts) ctx.lineTo(p.x * px, p.y * px);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }, [classes, chunks, width, height, settings.cellPx, showPaint, showChunks, showSymbols, runState, tool]);
+
+  useEffect(draw, [draw, paintVersion]);
+
+  // Template preview
+  useEffect(() => {
+    const c = sampleRef.current;
+    if (!c || !sample) return;
+    c.width = sample.size;
+    c.height = sample.size;
+    c.getContext("2d")!.putImageData(classesToImage(sample.data, sample.size, sample.size), 0, 0);
+  }, [sample]);
+
+  // ---------------------------------------------------------------- input
+
+  const toCell = (e: React.PointerEvent<HTMLCanvasElement>): Point => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return {
+      x: ((e.clientX - rect.left) / rect.width) * width,
+      y: ((e.clientY - rect.top) / rect.height) * height,
+    };
+  };
+
+  const brushAt = (p: Point) => {
+    const prev = lastPoint.current ?? p;
+    if (tool === "magic") {
+      magic.current ??= new Uint8Array(width * height);
+      stampLine(magic.current, settings, prev, p, brush, 1);
+    } else {
+      stampLine(paint.current, settings, prev, p, brush, BRUSH_PAINT[tool] ?? 0);
+    }
+    lastPoint.current = p;
+    setPaintVersion((v) => v + 1);
+  };
+
+  const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (tool === "magic" && runState !== "done" && runState !== "stopped") return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const p = toCell(e);
+    if (tool === "island" || tool === "lake") {
+      lasso.current = [p];
+      draw();
+    } else {
+      lastPoint.current = null;
+      brushAt(p);
+    }
+  };
+
+  const onPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    const p = toCell(e);
+    if (lasso.current) {
+      lasso.current.push(p);
+      draw();
+    } else if (lastPoint.current) {
+      brushAt(p);
+    }
+  };
+
+  const onPointerUp = () => {
+    if (lasso.current) {
+      fillOutline(paint.current, settings, lasso.current, tool === "lake" ? Paint.Water : Paint.Land);
+      lasso.current = null;
+      setPaintVersion((v) => v + 1);
+    }
+    if (tool === "magic" && magic.current) {
+      const mask = dilate(magic.current, settings, 0);
+      magic.current = null;
+      runId.current += 1;
+      setRunState("running");
+      send({ type: "regenerate", id: runId.current, mask, stepsPerFrame: settings.speed }, [mask.buffer]);
+    }
+    lastPoint.current = null;
+  };
+
+  // -------------------------------------------------------------- actions
+
+  const randomMap = () => {
+    const seed = randomSeed();
+    set("seed", seed);
+    settingsRef.current = { ...settingsRef.current, seed };
+    pendingRandom.current = true;
+    send({ type: "landMask", width, height, seed, landRatio: settings.landRatio });
+  };
+
+  const clearPaint = () => {
+    paint.current = new Uint8Array(width * height);
+    setPaintVersion((v) => v + 1);
+  };
+
+  const exportPng = () => {
+    const c = canvasRef.current;
+    if (!c) return;
+    const a = document.createElement("a");
+    a.download = `wfc-map-${settings.seed}.png`;
+    a.href = c.toDataURL("image/png");
+    a.click();
+  };
+
+  const busy = runState === "running";
+  const progress = stats ? 1 - stats.undecided / (width * height) : 0;
+
+  return (
+    <div className="app">
+      <header>
+        <h1>WFC Fantasy Map Generator</h1>
+        <span className="sub">Wave Function Collapse · Rust/WASM core · variable-size chunk collapse</span>
+      </header>
+
+      <main>
+        <aside className="panel">
+          <section>
+            <h2>Draw</h2>
+            <div className="tools">
+              {TOOLS.map((t) => (
+                <button
+                  key={t.id}
+                  className={tool === t.id ? "active" : ""}
+                  title={t.hint}
+                  onClick={() => setTool(t.id)}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+            <Slider label="Brush size" value={brush} min={1} max={12} step={1} onChange={setBrush} />
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={settings.unpaintedIsWater}
+                onChange={(e) => set("unpaintedIsWater", e.target.checked)}
+              />
+              Unpainted area is water
+            </label>
+            <Slider
+              label="Coast freedom"
+              hint="Cells around a painted edge that the algorithm may shape freely"
+              value={settings.slack}
+              min={0}
+              max={4}
+              step={1}
+              onChange={(v) => set("slack", v)}
+            />
+            <Slider
+              label="Deep sea distance"
+              hint="Water at least this far from land is always deep (0 = off)"
+              value={settings.deepWater}
+              min={0}
+              max={16}
+              step={1}
+              onChange={(v) => set("deepWater", v)}
+            />
+            <div className="row">
+              <button onClick={clearPaint}>Clear drawing</button>
+            </div>
+          </section>
+
+          <section>
+            <h2>Generate</h2>
+            <div className="row">
+              <button className="primary" disabled={!modelInfo || busy} onClick={generate}>
+                Generate
+              </button>
+              <button className="primary" disabled={!modelInfo || busy} onClick={randomMap}>
+                Random map
+              </button>
+              {busy && <button onClick={() => send({ type: "stop" })}>Stop</button>}
+            </div>
+            <div className="row seed">
+              <label>
+                Seed
+                <input type="number" value={settings.seed} onChange={(e) => set("seed", Number(e.target.value) || 0)} />
+              </label>
+              <button onClick={() => set("seed", randomSeed())} title="New seed">
+                ⟳
+              </button>
+            </div>
+            <Slider
+              label="Land share (random map)"
+              value={settings.landRatio}
+              min={0.1}
+              max={0.7}
+              step={0.01}
+              onChange={(v) => set("landRatio", v)}
+            />
+            <Slider
+              label="Animation"
+              hint="Steps per frame, 0 = as fast as possible"
+              value={settings.speed}
+              min={0}
+              max={20}
+              step={1}
+              onChange={(v) => set("speed", v)}
+            />
+          </section>
+
+          <section>
+            <h2>Chunks</h2>
+            <Slider
+              label="Max chunk size"
+              hint="Largest piece copied from the template in one go (cells per side). 1 = classic cell-by-cell WFC"
+              value={settings.chunkMax}
+              min={1}
+              max={16}
+              step={1}
+              onChange={(v) => set("chunkMax", v)}
+            />
+            <Slider
+              label="Size noise"
+              hint="0 = always the max size, 1 = sizes vary freely"
+              value={settings.chunkNoise}
+              min={0}
+              max={1}
+              step={0.05}
+              onChange={(v) => set("chunkNoise", v)}
+            />
+            <Slider
+              label="Copy penalty"
+              hint="How strongly to avoid reusing the same part of the template"
+              value={settings.copyPenalty}
+              min={0}
+              max={5}
+              step={0.1}
+              onChange={(v) => set("copyPenalty", v)}
+            />
+          </section>
+
+          <section>
+            <h2>Map & template</h2>
+            <div className="row two">
+              <NumberField label="Width" value={settings.width} min={16} max={320} onChange={(v) => set("width", v)} />
+              <NumberField label="Height" value={settings.height} min={16} max={240} onChange={(v) => set("height", v)} />
+            </div>
+            <Slider label="Cell size (px)" value={settings.cellPx} min={2} max={14} step={1} onChange={(v) => set("cellPx", v)} />
+            <Slider
+              label="Pattern size N"
+              hint="Size of the overlapping patterns learned from the template"
+              value={settings.patternSize}
+              min={2}
+              max={4}
+              step={1}
+              onChange={(v) => set("patternSize", v)}
+            />
+            <div className="template">
+              <canvas ref={sampleRef} className="sample" />
+              <div>
+                <div className="muted">Built-in template (noise terrain)</div>
+                <NumberField
+                  label="Template seed"
+                  value={settings.sampleSeed}
+                  min={0}
+                  max={99999}
+                  onChange={(v) => set("sampleSeed", v)}
+                />
+                <div className="muted">{modelInfo ? `${modelInfo.patterns} patterns · ${modelInfo.ms.toFixed(0)} ms` : "learning patterns…"}</div>
+              </div>
+            </div>
+          </section>
+
+          <section>
+            <h2>View</h2>
+            <label className="check">
+              <input type="checkbox" checked={showPaint} onChange={(e) => setShowPaint(e.target.checked)} />
+              Show drawing
+            </label>
+            <label className="check">
+              <input type="checkbox" checked={showChunks} onChange={(e) => setShowChunks(e.target.checked)} />
+              Show chunk borders
+            </label>
+            <label className="check">
+              <input type="checkbox" checked={showSymbols} onChange={(e) => setShowSymbols(e.target.checked)} />
+              Map symbols
+            </label>
+            <div className="row">
+              <button disabled={!classes} onClick={exportPng}>
+                Export PNG
+              </button>
+            </div>
+          </section>
+        </aside>
+
+        <div className="stage">
+          <div className="status">
+            <span className={`badge ${runState}`}>{runState}</span>
+            {stats && (
+              <>
+                <span>{(progress * 100).toFixed(0)}%</span>
+                <span>{elapsed.toFixed(0)} ms</span>
+                <span>{stats.steps} steps</span>
+                <span>
+                  {stats.chunks} chunks ({stats.chunkCells} cells)
+                </span>
+                <span>{stats.singleCells} single</span>
+                <span>{stats.backtracks} backtracks</span>
+                <span>{stats.resets} resets</span>
+                {stats.relaxed > 0 && <span className="warn">{stats.relaxed} constraints relaxed</span>}
+              </>
+            )}
+            {error && <span className="warn">{error}</span>}
+          </div>
+          <div className="canvas-wrap">
+            <canvas
+              ref={canvasRef}
+              className={`map tool-${tool}`}
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              onPointerCancel={onPointerUp}
+            />
+          </div>
+          <p className="muted help">
+            {TOOLS.find((t) => t.id === tool)?.hint}. Draw an island outline (or press <b>Random map</b>), then{" "}
+            <b>Generate</b>.
+          </p>
+        </div>
+      </main>
+    </div>
+  );
+}
+
+function Slider(props: {
+  label: string;
+  hint?: string;
+  value: number;
+  min: number;
+  max: number;
+  step: number;
+  onChange: (v: number) => void;
+}) {
+  return (
+    <label className="slider" title={props.hint}>
+      <span>
+        {props.label}
+        <b>{props.value}</b>
+      </span>
+      <input
+        type="range"
+        min={props.min}
+        max={props.max}
+        step={props.step}
+        value={props.value}
+        onChange={(e) => props.onChange(Number(e.target.value))}
+      />
+    </label>
+  );
+}
+
+function NumberField(props: { label: string; value: number; min: number; max: number; onChange: (v: number) => void }) {
+  const [text, setText] = useState(String(props.value));
+  useEffect(() => setText(String(props.value)), [props.value]);
+  const commit = () => {
+    const v = Math.round(Number(text));
+    if (Number.isFinite(v)) props.onChange(Math.min(props.max, Math.max(props.min, v)));
+    else setText(String(props.value));
+  };
+  return (
+    <label className="number">
+      {props.label}
+      <input
+        type="number"
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        onBlur={commit}
+        onKeyDown={(e) => e.key === "Enter" && commit()}
+      />
+    </label>
+  );
+}

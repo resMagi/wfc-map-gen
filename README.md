@@ -1,146 +1,80 @@
-# WFC Map Generator
+# WFC Fantasy Map Generator
 
-A Wave Function Collapse algorithm implementation in TypeScript with React, built for fun and educational purposes to explore procedural generation techniques.
+A fantasy map generator built on **Wave Function Collapse**. Draw a rough island outline (or roll a random one), and the
+generator fills it with terrain whose local structure is learned from a template map.
 
-## What This Project Does
+![Generated island](docs/screenshot.png)
 
-This is an interactive implementation of the **Wave Function Collapse (WFC)** algorithm - a procedural generation technique inspired by quantum mechanics. The algorithm analyzes a sample input image and generates new outputs that maintain the same local patterns and adjacency rules.
+Started as a TypeScript learning project; now a Rust/WebAssembly core with a React front end.
 
-### Key Features
+## Features
 
-- **Interactive UI**: Real-time pattern scanning and generation with visual feedback
-- **Configurable Parameters**: Adjust pattern size, scale factor, and output dimensions
-- **Step-by-Step Generation**: Watch the algorithm collapse the wave function one cell at a time
-- **Live Step Counter**: Track the generation progress in real-time
-- **Pattern Extraction**: Automatically extracts NxN patterns from input images with rotations and reflections
+- **Draw before generating**: island/lake outline tools (any freehand ring is closed automatically and filled), brushes for
+  land, water, mountains and forest, an eraser.
+- **Closed coastlines by construction**: the drawing becomes hard per-cell constraints for the solver. A configurable
+  *coast freedom* band around painted edges lets WFC shape a natural coastline instead of copying the pixel edge.
+- **Random maps** from a noise land mask.
+- **Variable-size chunk collapse**: instead of collapsing one cell at a time, the solver copies whole rectangles from the
+  template (size up to *max chunk size*, varied by *size noise*, steered away from reused template areas by *copy penalty*).
+  After placement a chunk is just many normal cells, so neighbours still fit exactly. A chunk that doesn't fit is shrunk
+  down to a single cell.
+- **Backtracking and local resets**: contradictions are undone chronologically; if that stalls, a region around the
+  conflict is reset and solved again.
+- **Magic reroll brush**: paint over a finished map to regenerate just that area, keeping everything else.
+- **No mirroring**: patterns are learned without rotation/reflection by default (mountain shading, lettering).
+- Deterministic: the same seed and settings give the same map.
 
-## How It Works
+## Architecture
 
-1. **Pattern Analysis**: The algorithm scans an input image and extracts all possible NxN patterns
-2. **Adjacency Rules**: It determines which patterns can be placed next to each other
-3. **Wave Function**: Initializes a grid where each cell contains all possible patterns (superposition)
-4. **Collapse**: Selects the cell with lowest entropy (fewest possibilities) and collapses it to a single pattern
-5. **Propagation**: Updates neighboring cells based on the newly collapsed pattern
-6. **Repeat**: Continues until the entire grid is collapsed or a contradiction is found
+```
+core/   Rust crate (wfc-core), compiled to WebAssembly with wasm-pack
+  model.rs    NxN overlapping patterns, frequencies, adjacency, source positions
+  solver.rs   wave (bitsets), incremental propagation, chunk collapse,
+              backtracking, local reset / regenerate
+  terrain.rs  terrain classes, built-in noise template, random land masks
+web/    Vite + React + TypeScript
+  wfc.worker.ts   runs the WASM solver in a Web Worker, streams progress
+  constraints.ts  drawing layer -> per-cell allowed classes
+  render.ts       canvas rendering, symbols, overlays
+```
 
-## Educational Purpose
+The solver works on a **semantic grid** (deep/shallow water, beach, grassland, forest, hills, mountains). The template
+is currently a built-in noise terrain; uploading a real map and classifying it into the same classes is the next phase.
 
-This project was created primarily as a learning exercise to understand:
+## Development
 
-- **Quantum-inspired algorithms** and how they apply to procedural generation
-- **React hooks** and state management patterns
-- **Canvas rendering** and pixel manipulation
-- **TypeScript** type safety and interface design
-- **Algorithm optimization** and performance considerations
-
-## Stretch Goal: Fantasy Map Generator
-
-The ultimate stretch goal for this project is to evolve into a **fantasy map generator** capable of creating:
-
-- **Terrain maps** with biomes, rivers, and mountains
-- **Dungeon layouts** with connected rooms and corridors
-- **City maps** with districts and road networks
-- **World maps** with continents and oceans
-
-The WFC algorithm is perfect for this because it ensures local consistency while allowing global variety - exactly what you need for believable procedural maps.
-
-## Getting Started
-
-### Prerequisites
-
-- Node.js 18+
-- npm, yarn, pnpm, or bun
-
-### Installation
+Requirements: Rust (with the `wasm32-unknown-unknown` target), [`wasm-pack`](https://rustwasm.github.io/wasm-pack/),
+Node.js 20+.
 
 ```bash
-# Clone the repository
-git clone https://github.com/your-username/wfc-map-gen.git
-cd wfc-map-gen
+rustup target add wasm32-unknown-unknown
+cargo install wasm-pack
 
-# Install dependencies
+cd web
 npm install
-# or
-yarn install
+npm run dev        # builds the WASM package, then starts Vite
+npm run build      # production build into web/dist
+npm test           # front-end unit tests
+
+cd ../core
+cargo test --release                       # solver tests
+cargo test --release -- --ignored --nocapture   # benchmark
 ```
 
-### Running the Development Server
+## Roadmap
 
-```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
-```
-
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the application.
-
-## Usage
-
-1. **Load an Image**: The app loads a default sample image (flowers.bmp)
-2. **Configure Settings**:
-   - Pattern Size: Size of patterns to extract (1-10)
-   - Scale Factor: Visual scaling of output pixels (1-20)
-3. **Scan Patterns**: Click "Scan Patterns" to analyze the input image
-4. **Generate Output**:
-   - "Generate Full Map" for complete generation
-   - "Generate Step" for step-by-step observation
-5. **Experiment**: Try different input images and settings
-
-## Technical Stack
-
-- **Framework**: Next.js 14 with React 18
-- **Language**: TypeScript
-- **Styling**: Tailwind CSS
-- **Rendering**: HTML5 Canvas API
-- **State Management**: React Hooks (useState, useRef, useEffect)
-
-## Project Structure
-
-```
-src/app/
-├── _wfc/
-│   ├── index.ts              # Main WFC algorithm hook
-│   ├── types.ts              # TypeScript type definitions
-│   └── components/
-│       ├── ConvasComponent.tsx  # Main UI component
-│       ├── Button.tsx           # Reusable button
-│       ├── Spinner.tsx          # Loading spinner
-│       └── Progress.tsx         # Progress indicator
-├── page.tsx                   # Main application page
-├── layout.tsx                 # Root layout
-└── globals.css                # Global styles
-```
-
-## Algorithm Implementation
-
-The core WFC algorithm is implemented as a React hook (`useWaveFunctionCollapse`) that manages:
-
-- **Pattern extraction** from input images with rotations/reflections
-- **Adjacency rule computation** for pattern compatibility
-- **Wave function management** with entropy tracking
-- **Cell collapse and propagation** logic
-- **Contradiction detection** and error handling
-
-## Contributing
-
-This is a personal educational project, but contributions are welcome! Areas for improvement:
-
-- Performance optimizations for larger patterns
-- Additional pattern transformations (scaling, skewing)
-- Better error handling and user feedback
-- More input image formats support
-- Advanced map generation features
-
-## License
-
-This project is open source and available under the [MIT License](LICENSE).
+1. ~~Rust/WASM core with chunk collapse, backtracking, regenerate~~
+2. ~~Web app with drawing tools and random maps~~
+3. Template upload: colour clustering + manual class assignment
+4. Render with image patches from the template instead of flat colours
+5. Rivers as path constraints, label layer with generated names, magic brush with new constraints
 
 ## Acknowledgments
 
-- **[Maxim Gumin](https://github.com/mxgmn)** - Original creator of the Wave Function Collapse algorithm
-- **[Robert Heaton](https://robertheaton.com/)** - [Excellent WFC algorithm explanation](https://robertheaton.com/2018/12/17/wavefunction-collapse-algorithm/)
-- **[ExUtumno](https://github.com/ExUtumno)** - Algorithm terminology and concepts
+- [Maxim Gumin](https://github.com/mxgmn/WaveFunctionCollapse): the original WFC algorithm
+- Paul Merrell: model synthesis and modifying in blocks
+- [Boris the Brave](https://www.boristhebrave.com/): DeBroglie and many WFC write-ups
+
+## License
+
+[MIT](LICENSE)
