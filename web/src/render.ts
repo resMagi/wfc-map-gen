@@ -7,6 +7,8 @@ export interface MapLayers {
   chunks: Uint32Array | null;
   paint: Uint8Array;
   magic: Uint8Array | null;
+  /** Rendered map in the template's art style; replaces the class colours. */
+  art?: CanvasImageSource | null;
 }
 
 export interface RenderOptions {
@@ -54,8 +56,12 @@ export function renderMap(ctx: CanvasRenderingContext2D, layers: MapLayers, opts
   ctx.canvas.width = width * px;
   ctx.canvas.height = height * px;
 
-  const img = classesToImage(classes, width, height);
-  if (scratch) {
+  if (layers.art) {
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = "high";
+    ctx.drawImage(layers.art, 0, 0, width * px, height * px);
+  } else if (scratch) {
+    const img = classesToImage(classes, width, height);
     scratch.width = width;
     scratch.height = height;
     scratch.getContext("2d")!.putImageData(img, 0, 0);
@@ -63,7 +69,7 @@ export function renderMap(ctx: CanvasRenderingContext2D, layers: MapLayers, opts
     ctx.drawImage(scratch, 0, 0, width * px, height * px);
   }
 
-  if (classes && opts.showSymbols && px >= 5) drawSymbols(ctx, classes, width, height, px);
+  if (classes && !layers.art && opts.showSymbols && px >= 5) drawSymbols(ctx, classes, width, height, px);
   if (opts.showPaint) drawCells(ctx, layers.paint, width, height, px, (v) => PAINT_COLORS[v] ?? null);
   if (layers.magic) drawCells(ctx, layers.magic, width, height, px, (v) => (v ? "rgba(170, 60, 220, 0.35)" : null));
   if (layers.chunks && opts.showChunks) drawChunkEdges(ctx, layers.chunks, width, height, px);

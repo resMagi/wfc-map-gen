@@ -3,6 +3,7 @@
 //! Native Rust API: [`model::Model`] and [`solver::Solver`].
 //! The `wasm_bindgen` wrappers below are what the web app uses.
 
+pub mod classify;
 pub mod model;
 pub mod noise;
 pub mod rng;
@@ -49,6 +50,7 @@ impl WfcModel {
 #[wasm_bindgen]
 pub struct WfcGenerator {
     solver: Solver,
+    model: Rc<Model>,
 }
 
 #[wasm_bindgen]
@@ -66,6 +68,7 @@ impl WfcGenerator {
         let params = Params { chunk_max, chunk_noise, copy_penalty, ..Params::default() };
         WfcGenerator {
             solver: Solver::new(Rc::clone(&model.inner), width, height, seed as u64, params),
+            model: Rc::clone(&model.inner),
         }
     }
 
@@ -118,6 +121,17 @@ impl WfcGenerator {
         self.solver.source_map()
     }
 
+    /// Like `sources`, but as template cell indices `x + y * template_width`
+    /// (the cell each output cell was copied from), for `WfcTemplate::render`.
+    pub fn template_sources(&self, template_width: usize) -> Vec<i32> {
+        let sw = self.model.src_w;
+        self.solver
+            .source_map()
+            .into_iter()
+            .map(|p| if p < 0 { -1 } else { (p as usize % sw + (p as usize / sw) * template_width) as i32 })
+            .collect()
+    }
+
     /// [steps, backtracks, resets, chunks, chunk_cells, single_cells, relaxed, undecided]
     pub fn stats(&self) -> Vec<u32> {
         let s = &self.solver.stats;
@@ -139,6 +153,106 @@ fn status_code(s: Status) -> u8 {
         Status::Running => 0,
         Status::Done => 1,
         Status::Failed => 2,
+    }
+}
+
+/// A template map image: its class grid (from `classify`, editable) and
+/// pixels, used to learn rules and to render results in its art style.
+#[wasm_bindgen]
+pub struct WfcTemplate {
+    width: usize,
+    height: usize,
+    cell_px: usize,
+    rgb: Vec<u8>,
+    classes: Vec<u8>,
+    excluded: Vec<u8>,
+}
+
+#[wasm_bindgen]
+impl WfcTemplate {
+    /// `rgba`: `width * cell_px` by `height * cell_px` pixels (canvas
+    /// ImageData). Classifies the image right away.
+    #[wasm_bindgen(constructor)]
+    pub fn new(rgba: &[u8], width: usize, height: usize, cell_px: usize) -> Result<WfcTemplate, JsError> {
+        let px = width * cell_px * height * cell_px;
+        if width == 0 || height == 0 || cell_px == 0 || rgba.len() != px * 4 {
+            return Err(JsError::new("template size does not match the pixel data"));
+        }
+        let mut rgb = Vec::with_capacity(px * 3);
+        for c in rgba.chunks_exact(4) {
+            rgb.extend_from_slice(&c[..3]);
+        }
+        let a = classify::analyse(&rgb, width, height, cell_px);
+        Ok(WfcTemplate { width, height, cell_px, rgb, classes: a.classes, excluded: a.excluded })
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn width(&self) -> usize {
+        self.width
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn height(&self) -> usize {
+        self.height
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn cell_px(&self) -> usize {
+        self.cell_px
+    }
+
+    pub fn classes(&self) -> Vec<u8> {
+        self.classes.clone()
+    }
+
+    /// 0 = usable, 1 = never used for rendering (lettering), 2 = never mirrored.
+    pub fn excluded(&self) -> Vec<u8> {
+        self.excluded.clone()
+    }
+
+    pub fn set_classes(&mut self, classes: &[u8]) -> Result<(), JsError> {
+        if classes.len() != self.width * self.height || classes.iter().any(|&c| c as usize >= terrain::NUM_CLASSES) {
+            return Err(JsError::new("invalid class grid"));
+        }
+        self.classes = classes.to_vec();
+        Ok(())
+    }
+
+    pub fn set_excluded(&mut self, excluded: &[u8]) -> Result<(), JsError> {
+        if excluded.len() != self.width * self.height {
+            return Err(JsError::new("invalid exclusion grid"));
+        }
+        self.excluded = excluded.to_vec();
+        Ok(())
+    }
+
+    /// Render a class grid in the template's style. `hints`: template cell
+    /// per output cell (`WfcGenerator::template_sources`) or empty.
+    /// Returns RGBA pixels of `w * cell_px` by `h * cell_px`.
+    pub fn render(&self, classes: &[u8], w: usize, h: usize, hints: &[i32], overlap: usize, seed: u32) -> Result<Vec<u8>, JsError> {
+        if classes.len() != w * h || (!hints.is_empty() && hints.len() != w * h) {
+            return Err(JsError::new("render size mismatch"));
+        }
+        let t = synth::Template {
+            classes: &self.classes,
+            width: self.width,
+            height: self.height,
+            rgb: &self.rgb,
+            cell_px: self.cell_px,
+            excluded: &self.excluded,
+        };
+        let p = synth::SynthParams {
+            overlap,
+            flip_safe: (1 << terrain::DEEP_WATER) | (1 << terrain::SHALLOW_WATER) | (1 << terrain::BEACH) | (1 << terrain::GRASS),
+            samples: 48,
+            seed: seed as u64,
+        };
+        let rgb = synth::synthesize(&t, classes, w, h, (!hints.is_empty()).then_some(hints), &p);
+        let mut out = Vec::with_capacity(rgb.len() / 3 * 4);
+        for c in rgb.chunks_exact(3) {
+            out.extend_from_slice(&[c[0], c[1], c[2], 255]);
+        }
+        Ok(out)
     }
 }
 

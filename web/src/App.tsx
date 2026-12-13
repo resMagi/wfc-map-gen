@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { buildConstraints, dilate, fillOutline, stampLine, type Point } from "./constraints";
-import type { FromWorker, RunState, Stats, ToWorker } from "./protocol";
+import { classShares, countClasses, UNREGULATED } from "./density";
+import type { FromWorker, RunState, Stats, TemplateSource, ToWorker } from "./protocol";
 import { classesToImage, renderMap } from "./render";
-import { Paint } from "./terrain";
+import TemplateEditor from "./TemplateEditor";
+import { CLASS_COLORS, CLASS_NAMES, Paint } from "./terrain";
 
 type Tool = "land" | "water" | "mountain" | "forest" | "erase" | "island" | "lake" | "magic";
 
@@ -40,6 +42,11 @@ interface Settings {
   speed: number;
   seed: number;
   landRatio: number;
+  /** Learn rotated/mirrored variants of the template layout. */
+  mirror: boolean;
+  densityStrength: number;
+  /** Template resolution for image templates. */
+  cellsAcross: number;
 }
 
 const DEFAULTS: Settings = {
@@ -57,7 +64,24 @@ const DEFAULTS: Settings = {
   speed: 0,
   seed: 1,
   landRatio: 0.38,
+  mirror: false,
+  densityStrength: 2,
+  cellsAcross: 250,
 };
+
+interface ImageTemplate {
+  name: string;
+  file: Blob;
+  /** For display in the editor. */
+  bitmap: ImageBitmap;
+  width: number;
+  height: number;
+  cellPx: number;
+  classes: Uint8Array;
+  excluded: Uint8Array;
+}
+
+type View = "art" | "classes";
 
 const randomSeed = () => Math.floor(Math.random() * 1_000_000);
 
@@ -74,7 +98,18 @@ export default function App() {
 
   const [workerReady, setWorkerReady] = useState(false);
   const [modelInfo, setModelInfo] = useState<{ patterns: number; ms: number } | null>(null);
-  const [sample, setSample] = useState<{ data: Uint8Array; size: number } | null>(null);
+  const [sample, setSample] = useState<{ data: Uint8Array; width: number; height: number } | null>(null);
+  const [targets, setTargets] = useState<number[] | null>(null);
+  const [counts, setCounts] = useState<Uint32Array | null>(null);
+  const [tpl, setTpl] = useState<ImageTemplate | null>(null);
+  const [useImage, setUseImage] = useState(false);
+  const [tplVersion, setTplVersion] = useState(0);
+  const [tplDirty, setTplDirty] = useState(false);
+  const [tplLoading, setTplLoading] = useState(false);
+  const [tab, setTab] = useState<"map" | "template">("map");
+  const [view, setView] = useState<View>("art");
+  const [art, setArt] = useState<{ id: number; bitmap: ImageBitmap; ms: number } | null>(null);
+  const [rendering, setRendering] = useState(false);
   const [classes, setClasses] = useState<Uint8Array | null>(null);
   const [chunks, setChunks] = useState<Uint32Array | null>(null);
   const [stats, setStats] = useState<Stats | null>(null);
@@ -91,10 +126,17 @@ export default function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const sampleRef = useRef<HTMLCanvasElement>(null);
   const worker = useRef<Worker | null>(null);
+  const tplRef = useRef(tpl);
+  tplRef.current = tpl;
+  const fileRef = useRef<HTMLInputElement>(null);
   const runId = useRef(0);
   const pendingRandom = useRef(false);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const targetsRef = useRef(targets);
+  targetsRef.current = targets;
+  const imageModeRef = useRef(false);
+  imageModeRef.current = useImage && tpl !== null;
 
   const send = (msg: ToWorker, transfer: Transferable[] = []) => worker.current?.postMessage(msg, transfer);
 
@@ -104,6 +146,7 @@ export default function App() {
     runId.current += 1;
     setError(null);
     setRunState("running");
+    setArt(null);
     send(
       {
         type: "generate",
@@ -116,6 +159,8 @@ export default function App() {
           chunkMax: s.chunkMax,
           chunkNoise: s.chunkNoise,
           copyPenalty: s.copyPenalty,
+          targets: targetsRef.current ?? [],
+          densityStrength: targetsRef.current ? s.densityStrength : 0,
           stepsPerFrame: s.speed,
         },
       },
@@ -133,17 +178,46 @@ export default function App() {
         case "ready":
           setWorkerReady(true);
           break;
+        case "template":
+          setTplLoading(false);
+          setTpl((t) =>
+            t && {
+              ...t,
+              width: msg.width,
+              height: msg.height,
+              cellPx: msg.cellPx,
+              classes: msg.classes,
+              excluded: msg.excluded,
+            },
+          );
+          setTplDirty(false);
+          setTplVersion((v) => v + 1);
+          break;
         case "model":
           setModelInfo({ patterns: msg.patternCount, ms: msg.ms });
-          setSample({ data: msg.sample, size: msg.sampleSize });
+          setSample({ data: msg.sample, width: msg.sampleWidth, height: msg.sampleHeight });
+          setTargets(classShares(countClasses(msg.sample)));
           break;
         case "progress":
           if (msg.id !== runId.current) break;
           setClasses(msg.classes);
           setChunks(msg.chunks);
+          setCounts(msg.counts);
           setStats(msg.stats);
           setRunState(msg.state);
           setElapsed(msg.ms);
+          if (msg.state === "done" && imageModeRef.current) {
+            setRendering(true);
+            send({ type: "render", id: msg.id, seed: settingsRef.current.seed });
+          }
+          break;
+        case "art":
+          if (msg.id !== runId.current) {
+            msg.bitmap.close();
+            break;
+          }
+          setRendering(false);
+          setArt({ id: msg.id, bitmap: msg.bitmap, ms: msg.ms });
           break;
         case "landMask": {
           const p = new Uint8Array(msg.mask.length);
@@ -159,6 +233,8 @@ export default function App() {
         case "error":
           setError(msg.message);
           setRunState("failed");
+          setRendering(false);
+          setTplLoading(false);
           break;
       }
     };
@@ -166,14 +242,23 @@ export default function App() {
   }, [generate]);
 
   // (Re)build the model when its inputs change
+  const imageMode = useImage && tpl !== null;
   useEffect(() => {
     if (!workerReady) return;
+    if (useImage && !tpl) return;
+    const t = tplRef.current;
+    const source: TemplateSource =
+      imageMode && t
+        ? { kind: "image", classes: t.classes.slice(), excluded: t.excluded.slice() }
+        : { kind: "noise", seed: settings.sampleSeed, size: 96 };
     setModelInfo(null);
+    setTargets(null);
     send({
       type: "model",
-      config: { patternSize: settings.patternSize, sampleSeed: settings.sampleSeed, sampleSize: 96 },
+      config: { source, patternSize: settings.patternSize, symmetry: settings.mirror ? 8 : 1 },
     });
-  }, [workerReady, settings.patternSize, settings.sampleSeed]);
+    // tplVersion: a new template was loaded or edits were applied
+  }, [workerReady, imageMode, tplVersion, settings.patternSize, settings.sampleSeed, settings.mirror]);
 
   // Resize the paint layer with the map
   useEffect(() => {
@@ -186,6 +271,8 @@ export default function App() {
       setPaintVersion((v) => v + 1);
     }
   }, [width, height]);
+
+  const showArt = view === "art" && art !== null && runState === "done";
 
   const draw = useCallback(() => {
     const ctx = canvasRef.current?.getContext("2d");
@@ -200,6 +287,7 @@ export default function App() {
         chunks: sized ? chunks : null,
         paint: paint.current,
         magic: magic.current,
+        art: showArt ? art.bitmap : null,
       },
       { cellPx: settings.cellPx, showPaint, showChunks, showSymbols: showSymbols && runState === "done" },
     );
@@ -216,18 +304,18 @@ export default function App() {
       ctx.stroke();
       ctx.setLineDash([]);
     }
-  }, [classes, chunks, width, height, settings.cellPx, showPaint, showChunks, showSymbols, runState, tool]);
+  }, [classes, chunks, width, height, settings.cellPx, showPaint, showChunks, showSymbols, runState, tool, showArt, art]);
 
-  useEffect(draw, [draw, paintVersion]);
+  useEffect(draw, [draw, paintVersion, tab]);
 
   // Template preview
   useEffect(() => {
     const c = sampleRef.current;
     if (!c || !sample) return;
-    c.width = sample.size;
-    c.height = sample.size;
-    c.getContext("2d")!.putImageData(classesToImage(sample.data, sample.size, sample.size), 0, 0);
-  }, [sample]);
+    c.width = sample.width;
+    c.height = sample.height;
+    c.getContext("2d")!.putImageData(classesToImage(sample.data, sample.width, sample.height), 0, 0);
+  }, [sample, tab]);
 
   // ---------------------------------------------------------------- input
 
@@ -286,6 +374,7 @@ export default function App() {
       magic.current = null;
       runId.current += 1;
       setRunState("running");
+      setArt(null);
       send({ type: "regenerate", id: runId.current, mask, stepsPerFrame: settings.speed }, [mask.buffer]);
     }
     lastPoint.current = null;
@@ -307,12 +396,55 @@ export default function App() {
   };
 
   const exportPng = () => {
-    const c = canvasRef.current;
+    let c = canvasRef.current;
     if (!c) return;
+    if (showArt) {
+      // full template resolution instead of the on-screen size
+      c = document.createElement("canvas");
+      c.width = art.bitmap.width;
+      c.height = art.bitmap.height;
+      c.getContext("2d")!.drawImage(art.bitmap, 0, 0);
+    }
     const a = document.createElement("a");
     a.download = `wfc-map-${settings.seed}.png`;
     a.href = c.toDataURL("image/png");
     a.click();
+  };
+
+  const loadTemplate = async (file: Blob, name: string, cellsAcross: number) => {
+    try {
+      setTplLoading(true);
+      setError(null);
+      const [display, forWorker] = await Promise.all([createImageBitmap(file), createImageBitmap(file)]);
+      tpl?.bitmap.close();
+      const empty = new Uint8Array(0);
+      setTpl({ name, file, bitmap: display, width: 0, height: 0, cellPx: 0, classes: empty, excluded: empty });
+      setUseImage(true);
+      // Image templates are noisier than the built-in one: smaller patterns
+      // and mirrored variants keep them solvable.
+      setSettings((s) => ({ ...s, patternSize: 2, mirror: true, cellPx: Math.max(s.cellPx, 8) }));
+      send({ type: "loadTemplate", bitmap: forWorker, cellsAcross }, [forWorker]);
+    } catch (err) {
+      setTplLoading(false);
+      setError(`Could not load image: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const onFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (file) void loadTemplate(file, file.name, settings.cellsAcross);
+  };
+
+  const useNoiseTemplate = () => {
+    setUseImage(false);
+    setSettings((s) => ({ ...s, patternSize: 3, mirror: false }));
+    if (tab === "template") setTab("map");
+  };
+
+  const applyTemplateEdits = () => {
+    setTplDirty(false);
+    setTplVersion((v) => v + 1);
   };
 
   const busy = runState === "running";
@@ -444,39 +576,101 @@ export default function App() {
           </section>
 
           <section>
-            <h2>Map & template</h2>
-            <div className="row two">
-              <NumberField label="Width" value={settings.width} min={16} max={320} onChange={(v) => set("width", v)} />
-              <NumberField label="Height" value={settings.height} min={16} max={240} onChange={(v) => set("height", v)} />
+            <h2>Template</h2>
+            <input ref={fileRef} type="file" accept="image/*" hidden onChange={onFile} />
+            <div className="row">
+              <button onClick={() => fileRef.current?.click()} disabled={tplLoading}>
+                {tplLoading ? "Analysing…" : "Load map image…"}
+              </button>
+              {tpl && !useImage && <button onClick={() => setUseImage(true)}>Use {tpl.name}</button>}
+              {imageMode && <button onClick={useNoiseTemplate}>Use built-in</button>}
             </div>
-            <Slider label="Cell size (px)" value={settings.cellPx} min={2} max={14} step={1} onChange={(v) => set("cellPx", v)} />
+            <div className="template">
+              <canvas ref={sampleRef} className="sample" />
+              <div>
+                <div className="muted">
+                  {imageMode && tpl ? `${tpl.name} · ${tpl.width}×${tpl.height} cells à ${tpl.cellPx}px` : "Built-in template (noise terrain)"}
+                </div>
+                {imageMode ? (
+                  <NumberField
+                    label="Cells across"
+                    value={settings.cellsAcross}
+                    min={60}
+                    max={400}
+                    onChange={(v) => {
+                      set("cellsAcross", v);
+                      if (tpl) void loadTemplate(tpl.file, tpl.name, v);
+                    }}
+                  />
+                ) : (
+                  <NumberField
+                    label="Template seed"
+                    value={settings.sampleSeed}
+                    min={0}
+                    max={99999}
+                    onChange={(v) => set("sampleSeed", v)}
+                  />
+                )}
+                <div className="muted">
+                  {modelInfo ? `${modelInfo.patterns} patterns · ${modelInfo.ms.toFixed(0)} ms` : "learning patterns…"}
+                </div>
+              </div>
+            </div>
+            {imageMode && (
+              <div className="row">
+                <button onClick={() => setTab("template")}>Edit classes &amp; lettering…</button>
+              </div>
+            )}
             <Slider
               label="Pattern size N"
-              hint="Size of the overlapping patterns learned from the template"
+              hint="Size of the overlapping patterns learned from the template. Image templates usually need 2"
               value={settings.patternSize}
               min={2}
               max={4}
               step={1}
               onChange={(v) => set("patternSize", v)}
             />
-            <div className="template">
-              <canvas ref={sampleRef} className="sample" />
-              <div>
-                <div className="muted">Built-in template (noise terrain)</div>
-                <NumberField
-                  label="Template seed"
-                  value={settings.sampleSeed}
-                  min={0}
-                  max={99999}
-                  onChange={(v) => set("sampleSeed", v)}
-                />
-                <div className="muted">{modelInfo ? `${modelInfo.patterns} patterns · ${modelInfo.ms.toFixed(0)} ms` : "learning patterns…"}</div>
-              </div>
+            <label className="check" title="Also learn rotated and mirrored variants of the template's layout: more variety and coasts facing every direction. Drawings and lettering in the rendered map are never mirrored.">
+              <input type="checkbox" checked={settings.mirror} onChange={(e) => set("mirror", e.target.checked)} />
+              Rotate &amp; mirror layout
+            </label>
+          </section>
+
+          <section>
+            <h2>Density</h2>
+            <Slider
+              label="Match template shares"
+              hint="How strongly the area share of each terrain is pulled towards the template's (0 = off)"
+              value={settings.densityStrength}
+              min={0}
+              max={4}
+              step={0.25}
+              onChange={(v) => set("densityStrength", v)}
+            />
+            <ShareTable targets={targets} counts={counts} />
+          </section>
+
+          <section>
+            <h2>Map</h2>
+            <div className="row two">
+              <NumberField label="Width" value={settings.width} min={16} max={320} onChange={(v) => set("width", v)} />
+              <NumberField label="Height" value={settings.height} min={16} max={240} onChange={(v) => set("height", v)} />
             </div>
+            <Slider label="Cell size (px)" value={settings.cellPx} min={2} max={24} step={1} onChange={(v) => set("cellPx", v)} />
           </section>
 
           <section>
             <h2>View</h2>
+            {imageMode && (
+              <div className="tools">
+                <button className={view === "art" ? "active" : ""} onClick={() => setView("art")}>
+                  Art
+                </button>
+                <button className={view === "classes" ? "active" : ""} onClick={() => setView("classes")}>
+                  Classes
+                </button>
+              </div>
+            )}
             <label className="check">
               <input type="checkbox" checked={showPaint} onChange={(e) => setShowPaint(e.target.checked)} />
               Show drawing
@@ -514,12 +708,37 @@ export default function App() {
                 {stats.relaxed > 0 && <span className="warn">{stats.relaxed} constraints relaxed</span>}
               </>
             )}
+            {rendering && <span>rendering art…</span>}
+            {art && !rendering && <span>art {art.ms.toFixed(0)} ms</span>}
             {error && <span className="warn">{error}</span>}
           </div>
+          {imageMode && (
+            <div className="tabs">
+              <button className={tab === "map" ? "active" : ""} onClick={() => setTab("map")}>
+                Map
+              </button>
+              <button className={tab === "template" ? "active" : ""} onClick={() => setTab("template")}>
+                Template{tplDirty ? " *" : ""}
+              </button>
+            </div>
+          )}
+          {tab === "template" && imageMode && tpl ? (
+            <TemplateEditor
+              image={tpl.bitmap}
+              width={tpl.width}
+              height={tpl.height}
+              classes={tpl.classes}
+              excluded={tpl.excluded}
+              dirty={tplDirty}
+              onEdit={() => setTplDirty(true)}
+              onApply={applyTemplateEdits}
+            />
+          ) : (
+          <>
           <div className="canvas-wrap">
             <canvas
               ref={canvasRef}
-              className={`map tool-${tool}`}
+              className={`map tool-${tool}${showArt ? " art" : ""}`}
               onPointerDown={onPointerDown}
               onPointerMove={onPointerMove}
               onPointerUp={onPointerUp}
@@ -530,6 +749,8 @@ export default function App() {
             {TOOLS.find((t) => t.id === tool)?.hint}. Draw an island outline (or press <b>Random map</b>), then{" "}
             <b>Generate</b>.
           </p>
+          </>
+          )}
         </div>
       </main>
     </div>
@@ -583,4 +804,42 @@ function NumberField(props: { label: string; value: number; min: number; max: nu
       />
     </label>
   );
+}
+
+function ShareTable({ targets, counts }: { targets: number[] | null; counts: Uint32Array | null }) {
+  const actual = counts ? classShares(counts) : null;
+  return (
+    <table className="shares">
+      <thead>
+        <tr>
+          <th />
+          <th>Template</th>
+          <th>Map</th>
+        </tr>
+      </thead>
+      <tbody>
+        {CLASS_NAMES.map((name, c) =>
+          UNREGULATED.includes(c) ? null : (
+            <tr key={name}>
+              <td>
+                <i style={{ background: `rgb(${CLASS_COLORS[c].join(",")})` }} />
+                {name}
+              </td>
+              <td>{targets ? pct(targets[c]) : "–"}</td>
+              <td className={actual && targets ? deviation(actual[c], targets[c]) : ""}>
+                {actual ? pct(actual[c]) : "–"}
+              </td>
+            </tr>
+          ),
+        )}
+      </tbody>
+    </table>
+  );
+}
+
+const pct = (v: number) => `${(v * 100).toFixed(1)}%`;
+
+function deviation(actual: number, target: number): string {
+  const d = Math.abs(actual - target);
+  return d > Math.max(0.02, target * 0.5) ? "off" : "";
 }

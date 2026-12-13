@@ -21,7 +21,17 @@ Started as a TypeScript learning project; now a Rust/WebAssembly core with a Rea
 - **Backtracking and local resets**: contradictions are undone chronologically; if that stalls, a region around the
   conflict is reset and solved again.
 - **Magic reroll brush**: paint over a finished map to regenerate just that area, keeping everything else.
-- **No mirroring**: patterns are learned without rotation/reflection by default (mountain shading, lettering).
+- **Your own template map**: load a map image (parchment style: light paper, teal water, ink drawings). It is split into
+  cells and classified automatically; lettering, roads and symbols on open land are detected and marked so they are never
+  copied. A template editor lets you repaint classes and mark or unmark lettering by hand, then relearn.
+- **Rendering in the template's art style** (no diffusion): every output cell is filled with pixels from a template cell
+  of the same class neighbourhood, preferring the cell the solver actually copied, joined along minimum-error seams
+  (image quilting). Ink drawings are never mirrored. Exports at full template resolution.
+- **Density control**: the area share of each terrain (forest, hills, mountains, lakes, plains) is pulled towards the
+  template's, early and throughout the run; under-represented terrain is seeded in open territory and grows from there.
+  Template vs. map shares are shown live.
+- **Mirroring under control**: rotated/mirrored variants of the template *layout* can be learned for more variety (on by
+  default for image templates), but rendered drawings and lettering always keep their orientation.
 - Deterministic: the same seed and settings give the same map.
 
 ## Architecture
@@ -32,14 +42,19 @@ core/   Rust crate (wfc-core), compiled to WebAssembly with wasm-pack
   solver.rs   wave (bitsets), incremental propagation, chunk collapse,
               backtracking, local reset / regenerate
   terrain.rs  terrain classes, built-in noise template, random land masks
+  classify.rs map image -> class grid + lettering/ink flags
+  synth.rs    texture-by-numbers renderer (template patches, min-error seams)
 web/    Vite + React + TypeScript
   wfc.worker.ts   runs the WASM solver in a Web Worker, streams progress
   constraints.ts  drawing layer -> per-cell allowed classes
   render.ts       canvas rendering, symbols, overlays
+  density.ts      template/map area shares
+  TemplateEditor.tsx  class and lettering editor for image templates
 ```
 
-The solver works on a **semantic grid** (deep/shallow water, beach, grassland, forest, hills, mountains). The template
-is currently a built-in noise terrain; uploading a real map and classifying it into the same classes is the next phase.
+The solver works on a **semantic grid** (deep/shallow water, beach, grassland, forest, hills, mountains). Rules come
+either from the built-in noise terrain or from a classified map image; the image's pixels are then used to render the
+result. No template images are shipped with the repository: use a map you have the rights to.
 
 ## Development
 
@@ -65,9 +80,10 @@ cargo test --release -- --ignored --nocapture   # benchmark
 
 1. ~~Rust/WASM core with chunk collapse, backtracking, regenerate~~
 2. ~~Web app with drawing tools and random maps~~
-3. Template upload: colour clustering + manual class assignment
-4. Render with image patches from the template instead of flat colours
-5. Rivers as path constraints, label layer with generated names, magic brush with new constraints
+3. ~~Template upload with automatic classification and editor~~
+4. ~~Render with image patches from the template instead of flat colours~~
+5. Regional density budgets (mountain ranges instead of scattered peaks), softer chunk edges, sub-cell coastlines
+6. Rivers as path constraints, label layer with generated names, magic brush with new constraints
 
 ## Acknowledgments
 

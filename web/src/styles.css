@@ -36,7 +36,7 @@ button.primary:hover:not(:disabled) { background: #7a4f26; }
 .number { display: flex; flex-direction: column; gap: 2px; }
 input[type="number"] { font: inherit; padding: 4px 6px; border: 1px solid #bca98a; border-radius: 5px; background: #fffdf8; width: 100%; }
 .template { display: flex; gap: 10px; align-items: flex-start; margin-top: 8px; }
-.sample { width: 96px; height: 96px; image-rendering: pixelated; border: 1px solid #bca98a; border-radius: 4px; flex-shrink: 0; }
+.sample { width: 96px; height: auto; max-height: 120px; image-rendering: pixelated; border: 1px solid #bca98a; border-radius: 4px; flex-shrink: 0; }
 .muted { color: var(--muted); font-size: 12px; }
 .stage { flex: 1; min-width: 0; padding: 14px 22px; display: flex; flex-direction: column; gap: 10px; }
 .status { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; color: var(--muted); align-items: center; font-variant-numeric: tabular-nums; }
@@ -49,3 +49,17 @@ input[type="number"] { font: inherit; padding: 4px 6px; border: 1px solid #bca98
 canvas.map { display: block; image-rendering: pixelated; border: 6px solid #5b3a1a; border-radius: 3px; box-shadow: 0 6px 24px rgba(60, 40, 20, 0.25); cursor: crosshair; touch-action: none; background: var(--paper); }
 canvas.map.tool-magic { cursor: cell; }
 .help { margin: 0; }
+canvas.map.art { image-rendering: auto; }
+canvas.map.template-view { image-rendering: auto; cursor: crosshair; }
+.tabs { display: flex; gap: 6px; }
+.tools.wide { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
+.swatch i, .shares i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; border: 1px solid rgba(0,0,0,.2); }
+.editor { display: flex; flex-direction: column; gap: 8px; }
+.editor-tools { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; font-size: 13px; }
+.editor-tools .tools { margin: 0; flex: 1 1 100%; }
+.slider.inline { width: 160px; margin: 0; }
+.shares { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; margin-top: 6px; }
+.shares th { text-align: right; font-weight: 600; color: var(--muted); }
+.shares td { padding: 2px 0; text-align: right; }
+.shares td:first-child { text-align: left; }
+.shares td.off { color: #a33a2a; }

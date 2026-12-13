@@ -1,7 +1,14 @@
+/** Where the rules are learned from. */
+export type TemplateSource =
+  | { kind: "noise"; seed: number; size: number }
+  /** The loaded image template, with the (possibly edited) grids. */
+  | { kind: "image"; classes: Uint8Array; excluded: Uint8Array };
+
 export interface ModelConfig {
+  source: TemplateSource;
   patternSize: number;
-  sampleSeed: number;
-  sampleSize: number;
+  /** 1 = patterns as drawn, 8 = also rotated and mirrored. */
+  symmetry: number;
 }
 
 export interface GenerateConfig {
@@ -11,14 +18,20 @@ export interface GenerateConfig {
   chunkMax: number;
   chunkNoise: number;
   copyPenalty: number;
+  /** Target share per class (-1 = not regulated). */
+  targets: number[];
+  /** 0 = density control off. */
+  densityStrength: number;
   /** Observations per animation frame; 0 = as fast as possible. */
   stepsPerFrame: number;
 }
 
 export type ToWorker =
+  | { type: "loadTemplate"; bitmap: ImageBitmap; cellsAcross: number }
   | { type: "model"; config: ModelConfig }
   | { type: "generate"; id: number; config: GenerateConfig; allowed: Uint32Array }
   | { type: "regenerate"; id: number; mask: Uint8Array; stepsPerFrame: number }
+  | { type: "render"; id: number; seed: number }
   | { type: "landMask"; width: number; height: number; seed: number; landRatio: number }
   | { type: "stop" };
 
@@ -37,15 +50,33 @@ export type RunState = "running" | "done" | "failed" | "stopped";
 
 export type FromWorker =
   | { type: "ready" }
-  | { type: "model"; patternCount: number; sample: Uint8Array; sampleSize: number; ms: number }
+  | {
+      type: "template";
+      width: number;
+      height: number;
+      cellPx: number;
+      classes: Uint8Array;
+      excluded: Uint8Array;
+      ms: number;
+    }
+  | {
+      type: "model";
+      patternCount: number;
+      sample: Uint8Array;
+      sampleWidth: number;
+      sampleHeight: number;
+      ms: number;
+    }
   | {
       type: "progress";
       id: number;
       state: RunState;
       classes: Uint8Array;
       chunks: Uint32Array;
+      counts: Uint32Array;
       stats: Stats;
       ms: number;
     }
+  | { type: "art"; id: number; bitmap: ImageBitmap; ms: number }
   | { type: "landMask"; mask: Uint8Array }
   | { type: "error"; message: string };
