@@ -214,14 +214,45 @@ impl Solver {
         self.usage.iter_mut().for_each(|u| *u = 0);
         self.chunk_of.iter_mut().for_each(|c| *c = 0);
         self.next_chunk = 1;
-        let mut domain_cache: HashMap<u32, Vec<u64>> = HashMap::new();
-        for attempt in 0..200 {
+        let wl = self.wl;
+        let all = self.m.patterns_for_classes(0);
+        // Patterns that can have *some* neighbour in each direction. A cell
+        // whose neighbour could still be anything only needs these.
+        let mut any_dir = vec![0u64; 4 * wl];
+        for d in 0..4 {
+            for p in 0..self.m.p {
+                let row = self.m.prop_row(d, p);
+                for k in 0..wl {
+                    any_dir[d * wl + k] |= row[k];
+                }
+            }
+        }
+        let mut domain_cache: HashMap<(u32, u8), Vec<u64>> = HashMap::new();
+        let mut radius = 2;
+        for _ in 0..200 {
             for cell in 0..self.w * self.h {
                 let mask = self.allowed[cell];
-                let dom = domain_cache
-                    .entry(mask)
-                    .or_insert_with(|| self.m.patterns_for_classes(mask));
-                self.wave[cell * self.wl..(cell + 1) * self.wl].copy_from_slice(dom);
+                let mut sides = 0u8;
+                for d in 0..4 {
+                    if self.neighbor(cell, d).is_some() {
+                        sides |= 1 << d;
+                    }
+                }
+                let dom = domain_cache.entry((mask, sides)).or_insert_with(|| {
+                    let mut dom = self.m.patterns_for_classes(mask);
+                    for d in 0..4 {
+                        if sides & (1 << d) != 0 {
+                            // pattern here must be reachable from the neighbour in direction d
+                            let from = &any_dir[OPPOSITE[d] * wl..(OPPOSITE[d] + 1) * wl];
+                            dom.iter_mut().zip(from).for_each(|(a, b)| *a &= b);
+                        }
+                    }
+                    dom
+                });
+                self.wave[cell * wl..(cell + 1) * wl].copy_from_slice(dom);
+                // Neighbours were filtered against "anything", so propagation
+                // only has to account for what each cell lost relative to that.
+                self.last_prop[cell * wl..(cell + 1) * wl].copy_from_slice(&all);
             }
             self.recount_all();
             self.clear_history();
@@ -231,9 +262,10 @@ impl Solver {
                     empty = Some(cell);
                     break;
                 }
-                self.push_full(cell);
+                if self.wave[cell * wl..(cell + 1) * wl] != all[..] {
+                    self.push(cell);
+                }
             }
-            self.last_prop.copy_from_slice(&self.wave);
             let ok = match empty {
                 Some(cell) => {
                     self.contradiction = Some(cell);
@@ -250,15 +282,23 @@ impl Solver {
                 self.status = if self.undecided == 0 { Status::Done } else { Status::Running };
                 return Ok(());
             }
-            // Relax constraints around the conflict and try again.
+            // Relax constraints around the conflict and try again. The
+            // contradiction often surfaces away from its cause, so grow the
+            // radius whenever relaxing changed nothing.
             let center = self.contradiction.take().unwrap_or(0);
-            let radius = 2 + attempt / 10;
-            self.for_square(center, radius, |s, cell| {
-                if s.allowed[cell] != 0 {
-                    s.allowed[cell] = 0;
-                    s.stats.relaxed += 1;
+            loop {
+                let before = self.stats.relaxed;
+                self.for_square(center, radius, |s, cell| {
+                    if s.allowed[cell] != 0 {
+                        s.allowed[cell] = 0;
+                        s.stats.relaxed += 1;
+                    }
+                });
+                if self.stats.relaxed != before || radius > self.w.max(self.h) {
+                    break;
                 }
-            });
+                radius *= 2;
+            }
         }
         self.status = Status::Failed;
         Err("constraints could not be satisfied".into())
@@ -705,7 +745,7 @@ impl Solver {
                 self.removed[k] = r;
                 n_removed += r.count_ones();
             }
-            let by_support = self.full[c] || n_removed >= self.count[c];
+            let by_support = self.full[c] || n_removed >= self.count[c] || self.supports_cached(c);
             self.full[c] = false;
             self.last_prop[c * wl..(c + 1) * wl].copy_from_slice(&self.wave[c * wl..(c + 1) * wl]);
             if n_removed == 0 && !by_support {
@@ -774,6 +814,16 @@ impl Solver {
             }
             self.lost[k] = keep_lost;
         }
+    }
+
+    /// Whether the supports of `c`'s current domain are already cached
+    /// (cheap to use, so preferred over removal-based propagation).
+    fn supports_cached(&self, c: usize) -> bool {
+        if self.count[c] < CACHE_MIN_COUNT {
+            return false;
+        }
+        let dom = &self.wave[c * self.wl..(c + 1) * self.wl];
+        matches!(self.sup_cache.get(&hash_words(dom)), Some((d, _)) if d.as_slice() == dom)
     }
 
     fn compute_supports(&mut self, c: usize) {
