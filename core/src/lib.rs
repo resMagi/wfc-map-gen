@@ -7,6 +7,7 @@ pub mod model;
 pub mod noise;
 pub mod rng;
 pub mod solver;
+pub mod synth;
 pub mod terrain;
 
 use std::rc::Rc;
