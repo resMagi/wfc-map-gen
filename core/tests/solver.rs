@@ -196,3 +196,43 @@ fn bench_large_map() {
         }
     }
 }
+
+#[test]
+fn regional_budgets_put_mountains_where_planned() {
+    let m = model(3);
+    let (w, h) = (96, 64);
+    let mut targets = vec![-1.0; 7];
+    targets[GRASS as usize] = 0.6;
+    targets[FOREST as usize] = 0.2;
+    targets[HILLS as usize] = 0.05;
+    targets[MOUNTAIN as usize] = 0.15;
+    let run = |region_size: usize| {
+        let params = Params { density_strength: 2.0, region_size: 8, ..Params::default() };
+        let mut s = Solver::new(Rc::clone(&m), w, h, 5, params);
+        s.set_constraints(&vec![LAND_MASK; w * h]).unwrap();
+        s.set_class_targets(&targets);
+        s.reset().unwrap();
+        let (plan, bw, bh) = s.region_targets();
+        assert_eq!((bw, bh), (12, 8));
+        let plan = plan.to_vec();
+        // Same plan (same seed), then solve with or without using it.
+        s.params_mut().region_size = region_size;
+        if region_size == 0 {
+            s.reset().unwrap();
+        }
+        while s.run(1000) == Status::Running {}
+        assert_eq!(s.status(), Status::Done);
+        assert!(s.is_consistent());
+        let planned = |i: usize| plan[((i % w) / 8 + (i / w) / 8 * bw) * 7 + MOUNTAIN as usize] > 0.15;
+        let area = (0..w * h).filter(|&i| planned(i)).count() as f64 / (w * h) as f64;
+        let cl = s.classes();
+        let total = cl.iter().filter(|&&c| c == MOUNTAIN).count();
+        let inside = cl.iter().enumerate().filter(|&(i, &c)| c == MOUNTAIN && planned(i)).count();
+        assert!(total > 100, "only {total} mountain cells");
+        // enrichment: share of mountains in planned blocks / their share of the area
+        inside as f64 / total as f64 / area
+    };
+    let (off, on) = (run(0), run(8));
+    eprintln!("mountain enrichment in planned blocks: without regions {off:.2}, with {on:.2}");
+    assert!(on > 1.8 && on > off * 1.5, "enrichment without regions {off:.2}, with {on:.2}");
+}

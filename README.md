@@ -30,6 +30,11 @@ Started as a TypeScript learning project; now a Rust/WebAssembly core with a Rea
 - **Density control**: the area share of each terrain (forest, hills, mountains, lakes, plains) is pulled towards the
   template's, early and throughout the run; under-represented terrain is seeded in open territory and grows from there.
   Template vs. map shares are shown live.
+- **Regional budgets**: the map is split into blocks with their own targets, so terrain is concentrated the way it is
+  in the template (most areas without mountains, a few dense ones) instead of sprinkled evenly. Where the dense blocks
+  go is decided by noise: a ridged field for mountains and hills, which lines them up into ranges, plain patches for
+  forests and lakes. A class is only planned where the drawing allows it. Lagging blocks grow existing ranges first
+  before planting new ones. The plan can be overlaid on the map.
 - **Mirroring under control**: rotated/mirrored variants of the template *layout* can be learned for more variety (on by
   default for image templates), but rendered drawings and lettering always keep their orientation.
 - Deterministic: the same seed and settings give the same map.
@@ -44,6 +49,7 @@ core/   Rust crate (wfc-core), compiled to WebAssembly with wasm-pack
   terrain.rs  terrain classes, built-in noise template, random land masks
   classify.rs map image -> class grid + lettering/ink flags
   synth.rs    texture-by-numbers renderer (template patches, min-error seams)
+  regions.rs  regional density budgets (quantile-mapped block targets, ridge/patch fields)
 web/    Vite + React + TypeScript
   wfc.worker.ts   runs the WASM solver in a Web Worker, streams progress
   constraints.ts  drawing layer -> per-cell allowed classes
@@ -82,8 +88,9 @@ cargo test --release -- --ignored --nocapture   # benchmark
 2. ~~Web app with drawing tools and random maps~~
 3. ~~Template upload with automatic classification and editor~~
 4. ~~Render with image patches from the template instead of flat colours~~
-5. Regional density budgets (mountain ranges instead of scattered peaks), softer chunk edges, sub-cell coastlines
-6. Rivers as path constraints, label layer with generated names, magic brush with new constraints
+5. ~~Regional density budgets (mountain ranges instead of scattered peaks)~~
+6. Softer chunk edges, sub-cell coastlines, brightness matching between patches
+7. Rivers as path constraints, label layer with generated names, magic brush with new constraints
 
 ## Acknowledgments
 

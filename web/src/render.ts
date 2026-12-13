@@ -1,4 +1,4 @@
-import { CLASS_COLORS, FOREST, HILLS, MOUNTAIN, PAINT_COLORS, PAPER } from "./terrain";
+import { CLASS_COLORS, FOREST, HILLS, MOUNTAIN, NUM_CLASSES, PAINT_COLORS, PAPER } from "./terrain";
 
 export interface MapLayers {
   width: number;
@@ -9,6 +9,15 @@ export interface MapLayers {
   magic: Uint8Array | null;
   /** Rendered map in the template's art style; replaces the class colours. */
   art?: CanvasImageSource | null;
+  /** Regional budgets to overlay. */
+  plan?: RegionPlan | null;
+}
+
+export interface RegionPlan {
+  plan: Float64Array;
+  width: number;
+  height: number;
+  blockSize: number;
 }
 
 export interface RenderOptions {
@@ -72,6 +81,7 @@ export function renderMap(ctx: CanvasRenderingContext2D, layers: MapLayers, opts
   if (classes && !layers.art && opts.showSymbols && px >= 5) drawSymbols(ctx, classes, width, height, px);
   if (opts.showPaint) drawCells(ctx, layers.paint, width, height, px, (v) => PAINT_COLORS[v] ?? null);
   if (layers.magic) drawCells(ctx, layers.magic, width, height, px, (v) => (v ? "rgba(170, 60, 220, 0.35)" : null));
+  if (layers.plan) drawPlan(ctx, layers.plan, px);
   if (layers.chunks && opts.showChunks) drawChunkEdges(ctx, layers.chunks, width, height, px);
 }
 
@@ -151,6 +161,25 @@ function drawSymbols(ctx: CanvasRenderingContext2D, classes: Uint8Array, width: 
         ctx.fill();
         ctx.fillRect(cx - s * 0.1, cy, s * 0.2, s * 0.6);
       }
+    }
+  }
+}
+
+/** Planned mountain (brown) and forest (green) share per region block. */
+function drawPlan(ctx: CanvasRenderingContext2D, p: RegionPlan, px: number) {
+  const s = p.blockSize * px;
+  for (let b = 0; b < p.width * p.height; b++) {
+    const x = (b % p.width) * s;
+    const y = Math.floor(b / p.width) * s;
+    const mountains = Math.max(0, p.plan[b * NUM_CLASSES + MOUNTAIN]) + Math.max(0, p.plan[b * NUM_CLASSES + HILLS]);
+    const forest = Math.max(0, p.plan[b * NUM_CLASSES + FOREST]);
+    if (mountains > 0.02) {
+      ctx.fillStyle = `rgba(110, 50, 20, ${Math.min(0.7, mountains * 1.2)})`;
+      ctx.fillRect(x, y, s, s);
+    }
+    if (forest > 0.02) {
+      ctx.fillStyle = `rgba(20, 110, 40, ${Math.min(0.6, forest * 1.2)})`;
+      ctx.fillRect(x, y, s, s);
     }
   }
 }

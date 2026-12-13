@@ -102,8 +102,20 @@ function generate(id: number, config: GenerateConfig, allowed: Uint32Array) {
     config.copyPenalty,
   );
   generator.set_constraints(allowed);
-  generator.set_density(Float64Array.from(config.targets), config.densityStrength);
+  generator.set_density(Float64Array.from(config.targets), config.densityStrength, config.regionSize);
   generator.reset();
+  const plan = generator.region_plan();
+  post(
+    {
+      type: "plan",
+      id,
+      plan,
+      width: generator.region_width,
+      height: generator.region_height,
+      blockSize: config.regionSize,
+    },
+    [plan.buffer],
+  );
   stepsPerFrame = config.stepsPerFrame;
   startRun(id);
 }

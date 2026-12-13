@@ -203,6 +203,12 @@ impl Model {
         &self.prop[start..start + self.wl]
     }
 
+    /// Class grid of the sample as seen by the model: the class of the
+    /// pattern at every source position (`src_w * src_h`).
+    pub fn sample_classes(&self) -> Vec<u8> {
+        self.src_pat.iter().map(|&p| self.class_of[p as usize]).collect()
+    }
+
     /// Bitset of all patterns whose class is in `mask` (0 = every class).
     pub fn patterns_for_classes(&self, mask: u32) -> Vec<u64> {
         let wl = self.wl;

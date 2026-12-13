@@ -22,6 +22,8 @@ export interface GenerateConfig {
   targets: number[];
   /** 0 = density control off. */
   densityStrength: number;
+  /** Block size of regional budgets; 0 = one global target. */
+  regionSize: number;
   /** Observations per animation frame; 0 = as fast as possible. */
   stepsPerFrame: number;
 }
@@ -78,5 +80,7 @@ export type FromWorker =
       ms: number;
     }
   | { type: "art"; id: number; bitmap: ImageBitmap; ms: number }
+  /** Regional budgets of a run: target share per block and class. */
+  | { type: "plan"; id: number; plan: Float64Array; width: number; height: number; blockSize: number }
   | { type: "landMask"; mask: Uint8Array }
   | { type: "error"; message: string };

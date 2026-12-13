@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::model::{Model, DX, DY, OPPOSITE};
+use crate::regions;
 use crate::rng::Rng;
 
 #[derive(Clone, Debug)]
@@ -39,6 +40,9 @@ pub struct Params {
     /// How strongly class shares are pulled towards `Solver::set_class_targets`
     /// (0 = off, 1 = proportional, higher = stricter).
     pub density_strength: f64,
+    /// Edge of the blocks with their own density targets (regional
+    /// budgets, see `regions`); 0 = one global target only.
+    pub region_size: usize,
 }
 
 impl Default for Params {
@@ -51,6 +55,7 @@ impl Default for Params {
             reset_radius: 4,
             max_resets: 400,
             density_strength: 0.0,
+            region_size: 0,
         }
     }
 }
@@ -99,6 +104,14 @@ const CACHE_MIN_COUNT: u32 = 48;
 const CACHE_MAX_ENTRIES: usize = 512;
 const MAX_DECISIONS: usize = 400;
 const CHUNK_TRIES: usize = 400;
+/// Bounds of the density multipliers.
+const MULT_MIN: f64 = 0.02;
+const MULT_MAX: f64 = 50.0;
+/// How much worse than the best candidate's ring fit a chunk may be and
+/// still be chosen for its density gain.
+const FIT_TOLERANCE: f64 = 0.5;
+/// Weight of the density pull in the chunk score (see `find_source`).
+const GAIN_WEIGHT: f64 = 1.5;
 const CHUNK_CANDIDATES: usize = 12;
 
 pub struct Solver {
@@ -151,6 +164,16 @@ pub struct Solver {
     regulated_total: f64,
     /// Current per-class weight multipliers from the density control.
     density: Vec<f64>,
+    /// Regional budgets (empty when off): blocks of `params.region_size`,
+    /// `rbw x rbh` of them; per block and class: target share, collapsed
+    /// cells, multiplier; per block: cells that can be regulated.
+    rbw: usize,
+    rbh: usize,
+    region_targets: Vec<f64>,
+    region_count: Vec<u32>,
+    region_mult: Vec<f64>,
+    region_total: Vec<f64>,
+    region_dirty: Vec<bool>,
 
     best_progress: usize,
     bt_since_progress: usize,
@@ -197,6 +220,13 @@ impl Solver {
             targets: vec![-1.0; model.num_classes],
             regulated_total: 0.0,
             density: vec![1.0; model.num_classes],
+            rbw: 0,
+            rbh: 0,
+            region_targets: Vec::new(),
+            region_count: Vec::new(),
+            region_mult: Vec::new(),
+            region_total: Vec::new(),
+            region_dirty: Vec::new(),
             best_progress: 0,
             bt_since_progress: 0,
             status: Status::Failed,
@@ -282,8 +312,132 @@ impl Solver {
             let t = self.targets[c];
             let share = (self.class_count[c] as f64 + t * prior) / (placed + prior);
             let ratio = if t > 0.0 { t / share.max(1e-6) } else { 0.0 };
-            self.density[c] = ratio.powf(strength).clamp(0.02, 50.0);
+            self.density[c] = ratio.powf(strength).clamp(MULT_MIN, MULT_MAX);
         }
+        self.update_regions(mask, strength);
+    }
+
+    /// Same feedback per block, for the blocks whose counts changed.
+    fn update_regions(&mut self, mask: u32, strength: f64) {
+        let nc = self.m.num_classes;
+        for b in 0..self.region_dirty.len() {
+            if !self.region_dirty[b] {
+                continue;
+            }
+            self.region_dirty[b] = false;
+            let total = self.region_total[b];
+            let placed: f64 =
+                (0..nc).filter(|c| mask >> c & 1 == 1).map(|c| self.region_count[b * nc + c] as f64).sum();
+            // A block is small: let its own counts dominate only once a fair
+            // part of it is decided.
+            let prior = (0.25 * total).max(4.0);
+            for c in 0..nc {
+                let i = b * nc + c;
+                if mask >> c & 1 == 0 || total <= 0.0 {
+                    self.region_mult[i] = 1.0;
+                    continue;
+                }
+                let t = self.region_targets[i].max(0.0);
+                let share = (self.region_count[i] as f64 + t * prior) / (placed + prior);
+                let ratio = if t > 0.0 { t / share.max(1e-6) } else { 0.0 };
+                self.region_mult[i] = ratio.powf(strength).clamp(MULT_MIN, MULT_MAX);
+            }
+        }
+    }
+
+    /// Density multiplier for `class` at `cell`: the global one, times the
+    /// regional one interpolated between block centres (no hard block
+    /// edges in the result).
+    fn mult(&self, cell: usize, class: usize) -> f64 {
+        if self.region_mult.is_empty() {
+            return self.density[class];
+        }
+        let nc = self.m.num_classes;
+        let bs = self.params.region_size as f64;
+        let fx = (((cell % self.w) as f64 + 0.5) / bs - 0.5).clamp(0.0, (self.rbw - 1) as f64);
+        let fy = (((cell / self.w) as f64 + 0.5) / bs - 0.5).clamp(0.0, (self.rbh - 1) as f64);
+        let (x0, y0) = (fx as usize, fy as usize);
+        let (x1, y1) = ((x0 + 1).min(self.rbw - 1), (y0 + 1).min(self.rbh - 1));
+        let (tx, ty) = (fx - x0 as f64, fy - y0 as f64);
+        // The regional budgets add up to the global ones, but blocks that
+        // cannot reach theirs (no fitting pieces nearby) leave a deficit. The
+        // global pull makes it up, but only in blocks planned for the class
+        // (scaled by how dense they are planned), so it cannot undo the plan.
+        let global = self.density[class].ln();
+        let tc = self.targets[class];
+        let at = |x: usize, y: usize| {
+            let i = (x + y * self.rbw) * nc + class;
+            let planned = if tc > 0.0 { (self.region_targets[i] / tc).clamp(0.0, 1.0) } else { 1.0 };
+            self.region_mult[i].ln() + global * planned
+        };
+        let top = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
+        let bottom = at(x0, y1) * (1.0 - tx) + at(x1, y1) * tx;
+        // Same bounds as a single multiplier: extreme weights make the
+        // single-cell picks choose patterns that lead into contradictions.
+        (top * (1.0 - ty) + bottom * ty).exp().clamp(MULT_MIN, MULT_MAX)
+    }
+
+    fn block_of(&self, cell: usize) -> usize {
+        let bs = self.params.region_size;
+        (cell % self.w) / bs + (cell / self.w) / bs * self.rbw
+    }
+
+    /// Set up the regional budgets after the initial propagation.
+    fn plan_regions(&mut self, reg_bits: &[u64]) {
+        self.rbw = 0;
+        self.rbh = 0;
+        self.region_targets.clear();
+        self.region_count.clear();
+        self.region_mult.clear();
+        self.region_total.clear();
+        self.region_dirty.clear();
+        let bs = self.params.region_size;
+        if bs == 0 || self.regulated_mask() == 0 || self.params.density_strength <= 0.0 {
+            return;
+        }
+        let nc = self.m.num_classes;
+        let wl = self.wl;
+        self.rbw = self.w.div_ceil(bs);
+        self.rbh = self.h.div_ceil(bs);
+        let nb = self.rbw * self.rbh;
+        // Per block and class: cells that can still become that class.
+        let class_bits: Vec<Vec<u64>> = (0..nc).map(|c| self.m.patterns_for_classes(1 << c)).collect();
+        let mut weight = vec![0.0; nb * nc];
+        for cell in 0..self.w * self.h {
+            let dom = &self.wave[cell * wl..(cell + 1) * wl];
+            if !dom.iter().zip(reg_bits).any(|(a, b)| a & b != 0) {
+                continue;
+            }
+            let b = self.block_of(cell);
+            for (c, bits) in class_bits.iter().enumerate() {
+                if dom.iter().zip(bits).any(|(a, b)| a & b != 0) {
+                    weight[b * nc + c] += 1.0;
+                }
+            }
+        }
+        let sample = self.m.sample_classes();
+        let seed = (self.rng.next_u64() >> 32) as u32;
+        self.region_targets =
+            regions::plan(&sample, self.m.src_w, self.m.src_h, bs, self.rbw, self.rbh, &weight, &self.targets, seed);
+        self.region_total = (0..nb)
+            .map(|b| (0..nc).filter(|&c| self.targets[c] >= 0.0).map(|c| weight[b * nc + c]).fold(0.0, f64::max))
+            .collect();
+        self.region_count = vec![0; nb * nc];
+        for cell in 0..self.w * self.h {
+            let c = self.cell_class[cell];
+            if c != 255 {
+                let b = self.block_of(cell);
+                self.region_count[b * nc + c as usize] += 1;
+            }
+        }
+        self.region_mult = vec![1.0; nb * nc];
+        self.region_dirty = vec![true; nb];
+    }
+
+    /// Target share per block and class (`regions::plan` output), empty if
+    /// regional budgets are off. Blocks are `region_size` cells wide.
+    pub fn region_targets(&self) -> (&[f64], usize, usize) {
+        (&self.region_targets, self.rbw, self.rbh)
     }
 
     /// Initialise the wave from the constraints and propagate. Unsatisfiable
@@ -369,6 +523,7 @@ impl Solver {
                         })
                         .count() as f64
                 };
+                self.plan_regions(&reg_bits);
                 self.best_progress = self.progress();
                 self.bt_since_progress = 0;
                 self.status = if self.undecided == 0 { Status::Done } else { Status::Running };
@@ -425,9 +580,8 @@ impl Solver {
         // When a class lags far behind, plant a chunk of it in untouched
         // territory now and then: next to the already generated area the
         // wave rarely admits it any more.
-        let lag = self.density.iter().copied().fold(1.0, f64::max);
-        if self.params.chunk_max > 1 && lag > 2.0 && self.rng.f64() < ((lag - 1.0) / 20.0).min(0.5) {
-            if let Some(seed) = self.random_open_cell() {
+        if let Some((seed, lag)) = self.seed_candidate() {
+            if self.rng.f64() < ((lag - 1.0) / 20.0).min(0.5) {
                 if self.try_chunk(seed) {
                     self.stats.seeds += 1;
                     self.after_success();
@@ -599,6 +753,73 @@ impl Solver {
         best
     }
 
+    /// Where to plant a lagging class, and how far it lags (> 2). Without
+    /// regional budgets: any open cell, judged by the global lag. With them:
+    /// among a few random open cells, the one whose surroundings lag the
+    /// most, strongly preferring cells next to that class already placed,
+    /// so ranges and forests grow on instead of scattering into specks.
+    fn seed_candidate(&mut self) -> Option<(usize, f64)> {
+        if self.params.chunk_max <= 1 {
+            return None;
+        }
+        let nc = self.m.num_classes;
+        if self.region_mult.is_empty() {
+            let lag = self.density.iter().copied().fold(1.0, f64::max);
+            return if lag > 2.0 { self.random_open_cell().map(|c| (c, lag)) } else { None };
+        }
+        let mut best: Option<(usize, f64, f64)> = None;
+        for _ in 0..16 {
+            let cell = self.rng.below(self.w * self.h);
+            if self.count[cell] <= 1 {
+                continue;
+            }
+            let (class, lag) = (0..nc)
+                .map(|c| (c, self.mult(cell, c)))
+                .fold((0, 1.0), |a, b| if b.1 > a.1 { b } else { a });
+            if lag <= 2.0 {
+                continue;
+            }
+            let score = if self.near_class(cell, class as u8, 2) {
+                lag * 4.0
+            } else if self.open_around(cell) {
+                lag
+            } else {
+                continue;
+            };
+            if best.is_none_or(|b| score > b.2) {
+                best = Some((cell, lag, score));
+            }
+        }
+        best.map(|b| (b.0, b.1))
+    }
+
+    /// Whether a cell of `class` is collapsed within `r` cells of `cell`.
+    fn near_class(&self, cell: usize, class: u8, r: isize) -> bool {
+        let (x, y) = ((cell % self.w) as isize, (cell / self.w) as isize);
+        (-r..=r).any(|dy| {
+            (-r..=r).any(|dx| {
+                let (nx, ny) = (x + dx, y + dy);
+                nx >= 0
+                    && ny >= 0
+                    && nx < self.w as isize
+                    && ny < self.h as isize
+                    && self.cell_class[nx as usize + ny as usize * self.w] == class
+            })
+        })
+    }
+
+    /// Whether the 3x3 surroundings of `cell` are all still open.
+    fn open_around(&self, cell: usize) -> bool {
+        let (x, y) = ((cell % self.w) as isize, (cell / self.w) as isize);
+        (-1..=1).all(|dy| {
+            (-1..=1).all(|dx| {
+                let (nx, ny) = (x + dx, y + dy);
+                nx < 0 || ny < 0 || nx >= self.w as isize || ny >= self.h as isize
+                    || self.count[nx as usize + ny as usize * self.w] > 1
+            })
+        })
+    }
+
     /// A random cell whose 3x3 surroundings are all still open.
     fn random_open_cell(&mut self) -> Option<usize> {
         for _ in 0..64 {
@@ -621,7 +842,8 @@ impl Solver {
     fn weighted_pick(&mut self, cell: usize) -> usize {
         let dom = &self.wave[cell * self.wl..(cell + 1) * self.wl];
         let m = &self.m;
-        let weight = |p: usize| m.weights[p] * self.density[m.class_of[p] as usize];
+        let mult: Vec<f64> = (0..m.num_classes).map(|c| self.mult(cell, c)).collect();
+        let weight = |p: usize| m.weights[p] * mult[m.class_of[p] as usize];
         let total: f64 = BitIter::new(dom).map(weight).sum();
         let mut r = self.rng.f64() * total;
         let mut last = 0;
@@ -704,11 +926,12 @@ impl Solver {
         for p in BitIter::new(&self.wave[anchor * wl..(anchor + 1) * wl]) {
             candidates.extend_from_slice(&m.positions_of[p]);
         }
-        let mut found: Vec<(f64, usize, usize)> = Vec::new();
+        let mut found: Vec<(f64, f64, usize, usize)> = Vec::new();
         // Classes the density control wants more of, for targeted sampling.
+        let anchor_mult: Vec<f64> = (0..m.num_classes).map(|c| self.mult(anchor, c)).collect();
         let wanted: Vec<(usize, f64)> = (0..m.num_classes)
-            .filter(|&c| self.density[c] > 1.2 && !m.positions_by_class[c].is_empty())
-            .map(|c| (c, self.density[c] - 1.0))
+            .filter(|&c| anchor_mult[c] > 1.2 && !m.positions_by_class[c].is_empty())
+            .map(|c| (c, anchor_mult[c] - 1.0))
             .collect();
         let wanted_total: f64 = wanted.iter().map(|w| w.1).sum();
         if !candidates.is_empty() {
@@ -754,13 +977,16 @@ impl Solver {
                     for i in 0..rw {
                         let pos = sx + i + (sy + j) * m.src_w;
                         used += self.usage[pos];
-                        gain += self.density[m.class_of[m.src_pat[pos] as usize] as usize] - 1.0;
+                        let class = m.class_of[m.src_pat[pos] as usize] as usize;
+                        gain += self.mult(ox + i + (oy + j) * self.w, class).ln();
                     }
                 }
-                // Average pull of the chunk's content: positive when it brings
-                // under-represented classes. Weighted strongly enough to beat
-                // the ring heuristic, which otherwise favours plain chunks.
-                let gain = 3.0 * (gain / (rw * rh) as f64).max(-1.0);
+                // Average pull of the chunk's content (log of the density
+                // multipliers): positive when it brings under-represented
+                // classes, negative when it brings classes not wanted here.
+                // Weighted strongly enough to beat the ring heuristic, which
+                // otherwise favours plain chunks.
+                let gain = GAIN_WEIGHT * gain / (rw * rh) as f64;
                 // Prefer sources whose surroundings also fit the cells around
                 // the rectangle: that predicts whether the chunk will
                 // propagate cleanly (adjacency alone misses diagonal effects).
@@ -768,17 +994,22 @@ impl Solver {
                 let score = ring_misfit * 4.0 - gain
                     + used as f64 / (rw * rh) as f64 * self.params.copy_penalty
                     + self.rng.f64() * 0.5;
-                found.push((score, sx, sy));
+                found.push((ring_misfit, score, sx, sy));
                 if found.len() >= CHUNK_CANDIDATES {
                     break;
                 }
             }
         }
         self.candidates = candidates;
+        // Fit comes first: the density pull may only choose among candidates
+        // that fit about as well as the best one, or a strong pull would
+        // force in pieces that cause contradictions later.
+        let best_fit = found.iter().map(|f| f.0).fold(f64::INFINITY, f64::min);
         found
             .into_iter()
-            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
-            .map(|(_, sx, sy)| (rect, sx, sy))
+            .filter(|f| f.0 <= best_fit + FIT_TOLERANCE)
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+            .map(|(_, _, sx, sy)| (rect, sx, sy))
     }
 
     /// Fraction of the in-bounds ring around `rect` whose source pattern
@@ -1155,6 +1386,16 @@ impl Solver {
                 self.class_count[class as usize] += 1;
             }
             self.cell_class[cell] = class;
+            if !self.region_count.is_empty() {
+                let (b, nc) = (self.block_of(cell), self.m.num_classes);
+                if old != 255 {
+                    self.region_count[b * nc + old as usize] -= 1;
+                }
+                if class != 255 {
+                    self.region_count[b * nc + class as usize] += 1;
+                }
+                self.region_dirty[b] = true;
+            }
         }
         if count > 1 {
             let (mut sw, mut swlw) = (0.0, 0.0);
@@ -1170,6 +1411,8 @@ impl Solver {
         self.count.iter_mut().for_each(|c| *c = 2);
         self.cell_class.iter_mut().for_each(|c| *c = 255);
         self.class_count.iter_mut().for_each(|c| *c = 0);
+        self.region_count.iter_mut().for_each(|c| *c = 0);
+        self.region_dirty.iter_mut().for_each(|d| *d = true);
         self.undecided = self.w * self.h;
         for cell in 0..self.w * self.h {
             self.update_cell(cell);

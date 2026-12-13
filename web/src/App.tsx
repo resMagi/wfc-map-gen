@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { buildConstraints, dilate, fillOutline, stampLine, type Point } from "./constraints";
 import { classShares, countClasses, UNREGULATED } from "./density";
 import type { FromWorker, RunState, Stats, TemplateSource, ToWorker } from "./protocol";
-import { classesToImage, renderMap } from "./render";
+import { classesToImage, renderMap, type RegionPlan } from "./render";
 import TemplateEditor from "./TemplateEditor";
 import { CLASS_COLORS, CLASS_NAMES, Paint } from "./terrain";
 
@@ -45,6 +45,8 @@ interface Settings {
   /** Learn rotated/mirrored variants of the template layout. */
   mirror: boolean;
   densityStrength: number;
+  /** Block size of regional budgets (0 = off). */
+  regionSize: number;
   /** Template resolution for image templates. */
   cellsAcross: number;
 }
@@ -66,6 +68,7 @@ const DEFAULTS: Settings = {
   landRatio: 0.38,
   mirror: false,
   densityStrength: 2,
+  regionSize: 8,
   cellsAcross: 250,
 };
 
@@ -95,6 +98,8 @@ export default function App() {
   const [showPaint, setShowPaint] = useState(true);
   const [showChunks, setShowChunks] = useState(false);
   const [showSymbols, setShowSymbols] = useState(true);
+  const [showPlan, setShowPlan] = useState(false);
+  const [plan, setPlan] = useState<RegionPlan | null>(null);
 
   const [workerReady, setWorkerReady] = useState(false);
   const [modelInfo, setModelInfo] = useState<{ patterns: number; ms: number } | null>(null);
@@ -161,6 +166,7 @@ export default function App() {
           copyPenalty: s.copyPenalty,
           targets: targetsRef.current ?? [],
           densityStrength: targetsRef.current ? s.densityStrength : 0,
+          regionSize: s.regionSize,
           stepsPerFrame: s.speed,
         },
       },
@@ -210,6 +216,9 @@ export default function App() {
             setRendering(true);
             send({ type: "render", id: msg.id, seed: settingsRef.current.seed });
           }
+          break;
+        case "plan":
+          if (msg.id === runId.current) setPlan(msg.width > 0 ? msg : null);
           break;
         case "art":
           if (msg.id !== runId.current) {
@@ -288,6 +297,7 @@ export default function App() {
         paint: paint.current,
         magic: magic.current,
         art: showArt ? art.bitmap : null,
+        plan: showPlan ? plan : null,
       },
       { cellPx: settings.cellPx, showPaint, showChunks, showSymbols: showSymbols && runState === "done" },
     );
@@ -304,7 +314,7 @@ export default function App() {
       ctx.stroke();
       ctx.setLineDash([]);
     }
-  }, [classes, chunks, width, height, settings.cellPx, showPaint, showChunks, showSymbols, runState, tool, showArt, art]);
+  }, [classes, chunks, width, height, settings.cellPx, showPaint, showChunks, showSymbols, runState, tool, showArt, art, showPlan, plan]);
 
   useEffect(draw, [draw, paintVersion, tab]);
 
@@ -647,6 +657,15 @@ export default function App() {
               step={0.25}
               onChange={(v) => set("densityStrength", v)}
             />
+            <Slider
+              label="Regional budgets"
+              hint="Block size (cells) with their own targets: terrain is concentrated like in the template, mountains along ranges, forests in patches. 0 = one global target (terrain spreads evenly)"
+              value={settings.regionSize}
+              min={0}
+              max={24}
+              step={4}
+              onChange={(v) => set("regionSize", v)}
+            />
             <ShareTable targets={targets} counts={counts} />
           </section>
 
@@ -678,6 +697,10 @@ export default function App() {
             <label className="check">
               <input type="checkbox" checked={showChunks} onChange={(e) => setShowChunks(e.target.checked)} />
               Show chunk borders
+            </label>
+            <label className="check" title="Overlay the regional budgets: where mountains/hills (brown) and forest (green) are planned">
+              <input type="checkbox" checked={showPlan} disabled={!plan} onChange={(e) => setShowPlan(e.target.checked)} />
+              Show region plan
             </label>
             <label className="check">
               <input type="checkbox" checked={showSymbols} onChange={(e) => setShowSymbols(e.target.checked)} />

@@ -6,6 +6,7 @@
 pub mod classify;
 pub mod model;
 pub mod noise;
+pub mod regions;
 pub mod rng;
 pub mod solver;
 pub mod synth;
@@ -77,11 +78,30 @@ impl WfcGenerator {
         self.solver.set_constraints(allowed).map_err(|e| JsError::new(&e))
     }
 
-    /// Target share per class (negative = not regulated) and how strongly
-    /// to pull towards it (0 = off). Call before `reset`.
-    pub fn set_density(&mut self, targets: &[f64], strength: f64) {
+    /// Target share per class (negative = not regulated), how strongly to
+    /// pull towards it (0 = off) and the block size of regional budgets
+    /// (0 = global only). Call before `reset`.
+    pub fn set_density(&mut self, targets: &[f64], strength: f64, region_size: usize) {
         self.solver.set_class_targets(targets);
-        self.solver.params_mut().density_strength = strength;
+        let p = self.solver.params_mut();
+        p.density_strength = strength;
+        p.region_size = region_size;
+    }
+
+    /// Planned mountain/hill/forest... share per region block and class
+    /// (`region_width * region_height * 7`), empty if regions are off.
+    pub fn region_plan(&self) -> Vec<f64> {
+        self.solver.region_targets().0.to_vec()
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn region_width(&self) -> usize {
+        self.solver.region_targets().1
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn region_height(&self) -> usize {
+        self.solver.region_targets().2
     }
 
     /// Collapsed cells per class.
