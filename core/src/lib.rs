@@ -99,6 +99,12 @@ impl WfcGenerator {
         self.solver.chunks().to_vec()
     }
 
+    /// Sample position per cell (index into the template grid of valid
+    /// window origins, `x + y * (template_width - N + 1)`), -1 if open.
+    pub fn sources(&self) -> Vec<i32> {
+        self.solver.source_map()
+    }
+
     /// [steps, backtracks, resets, chunks, chunk_cells, single_cells, relaxed, undecided]
     pub fn stats(&self) -> Vec<u32> {
         let s = &self.solver.stats;

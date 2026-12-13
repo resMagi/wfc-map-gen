@@ -108,6 +108,21 @@ fn regenerate_keeps_outside_cells() {
 }
 
 #[test]
+fn source_map_matches_classes() {
+    let m = model(3);
+    let mut s = Solver::new(Rc::clone(&m), 48, 32, 5, Params::default());
+    s.set_constraints(&vec![0; 48 * 32]).unwrap();
+    solve(&mut s);
+    let sample = terrain::sample_map(96, 96, 7);
+    let classes = s.classes();
+    for (cell, &pos) in s.source_map().iter().enumerate() {
+        assert!(pos >= 0);
+        let (sx, sy) = (pos as usize % m.src_w, pos as usize / m.src_w);
+        assert_eq!(sample[sx + sy * 96], classes[cell], "cell {cell}");
+    }
+}
+
+#[test]
 fn same_seed_same_map() {
     let m = model(3);
     let mut a = Solver::new(Rc::clone(&m), 40, 30, 11, Params::default());

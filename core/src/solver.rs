@@ -133,6 +133,8 @@ pub struct Solver {
     usage: Vec<u32>,
     chunk_of: Vec<u32>,
     next_chunk: u32,
+    /// Per chunk id - 1: (rect x, rect y, source x, source y).
+    chunk_src: Vec<(usize, usize, usize, usize)>,
 
     best_progress: usize,
     bt_since_progress: usize,
@@ -173,6 +175,7 @@ impl Solver {
             usage,
             chunk_of: vec![0; cells],
             next_chunk: 1,
+            chunk_src: Vec::new(),
             best_progress: 0,
             bt_since_progress: 0,
             status: Status::Failed,
@@ -214,6 +217,7 @@ impl Solver {
         self.usage.iter_mut().for_each(|u| *u = 0);
         self.chunk_of.iter_mut().for_each(|c| *c = 0);
         self.next_chunk = 1;
+        self.chunk_src.clear();
         let wl = self.wl;
         let all = self.m.patterns_for_classes(0);
         // Patterns that can have *some* neighbour in each direction. A cell
@@ -405,6 +409,67 @@ impl Solver {
         &self.chunk_of
     }
 
+    /// For every collapsed cell, the sample position (index into the
+    /// model's source grid) whose image content should be drawn there, or -1.
+    ///
+    /// Chunk cells use the rectangle they were copied from, so a chunk is one
+    /// seamless piece of the template. Other cells prefer to continue the
+    /// source of their left or upper neighbour (coherent synthesis), and fall
+    /// back to any sample position with the same pattern, then with the same
+    /// class. The result is deterministic for a given map.
+    pub fn source_map(&self) -> Vec<i32> {
+        let m = &self.m;
+        let cells = self.w * self.h;
+        let mut out = vec![-1i32; cells];
+        for cell in 0..cells {
+            let id = self.chunk_of[cell];
+            if id == 0 || self.count[cell] != 1 {
+                continue;
+            }
+            let (rx, ry, sx, sy) = self.chunk_src[id as usize - 1];
+            let (x, y) = (cell % self.w, cell / self.w);
+            out[cell] = (sx + x - rx + (sy + y - ry) * m.src_w) as i32;
+        }
+        let mut by_class: Vec<Vec<u32>> = vec![Vec::new(); m.num_classes];
+        for (pos, &pat) in m.src_pat.iter().enumerate() {
+            by_class[m.class_of[pat as usize] as usize].push(pos as u32);
+        }
+        for cell in 0..cells {
+            if out[cell] >= 0 {
+                continue;
+            }
+            let Some(pat) = self.pattern_at(cell) else { continue };
+            let (x, y) = (cell % self.w, cell / self.w);
+            let fits = |pos: i64| -> bool {
+                pos >= 0 && (pos as usize) < m.src_pat.len() && m.src_pat[pos as usize] as usize == pat
+            };
+            let mut choice = None;
+            if x > 0 && out[cell - 1] >= 0 {
+                let q = out[cell - 1] as i64;
+                if (q as usize % m.src_w) + 1 < m.src_w && fits(q + 1) {
+                    choice = Some(q + 1);
+                }
+            }
+            if choice.is_none() && y > 0 && out[cell - self.w] >= 0 {
+                let q = out[cell - self.w] as i64 + m.src_w as i64;
+                if fits(q) {
+                    choice = Some(q);
+                }
+            }
+            let h = (cell as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33;
+            let choice = choice.or_else(|| {
+                let list = &m.positions_of[pat];
+                (!list.is_empty()).then(|| list[h as usize % list.len()] as i64)
+            });
+            let choice = choice.or_else(|| {
+                let list = &by_class[m.class_of[pat] as usize];
+                (!list.is_empty()).then(|| list[h as usize % list.len()] as i64)
+            });
+            out[cell] = choice.map_or(-1, |c| c as i32);
+        }
+        out
+    }
+
     /// Pattern id of a collapsed cell.
     pub fn pattern_at(&self, cell: usize) -> Option<usize> {
         (self.count[cell] == 1).then(|| first_bit(&self.wave[cell * self.wl..(cell + 1) * self.wl]))
@@ -475,6 +540,7 @@ impl Solver {
                     self.decisions.push(Decision { mark, cell, pattern, chunk: Some(rect) });
                     let id = self.next_chunk;
                     self.next_chunk += 1;
+                    self.chunk_src.push((rect.x, rect.y, sx, sy));
                     for j in 0..rect.h {
                         for i in 0..rect.w {
                             self.chunk_of[rect.x + i + (rect.y + j) * self.w] = id;
