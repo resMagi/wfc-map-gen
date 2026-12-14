@@ -122,8 +122,22 @@ async function dinoFeatures(bitmap: ImageBitmap, pw: number, ph: number): Promis
   return acc;
 }
 
-/** Share of every template cell the text detector marks as text. */
-async function textShare(bitmap: ImageBitmap, width: number, height: number): Promise<Float32Array> {
+interface CellStats {
+  /** Share of every template cell the text detector marks as text. */
+  text: Float32Array;
+  /** Mean colour per cell, 3 floats 0..1. */
+  color: Float32Array;
+  /** Mean absolute luminance step between neighbouring pixels: how much is drawn in the cell. */
+  edge: Float32Array;
+  /** Mean colour of the cell's ink (pixels clearly darker than the cell), 3 floats; -1 = no ink. */
+  ink: Float32Array;
+}
+
+/** A pixel this much darker than its cell's mean counts as ink. */
+const INK_CONTRAST = 0.12;
+
+/** Colour, drawing density and text share of every template cell. */
+async function cellStats(bitmap: ImageBitmap, width: number, height: number): Promise<CellStats> {
   const session = await ort.InferenceSession.create(await fetchModel(OCR_URL, "text detector"));
   // Text works best near the image's own resolution: 8..16 px per cell.
   const cs = Math.max(8, Math.min(16, Math.floor(bitmap.width / width)));
@@ -165,7 +179,42 @@ async function textShare(bitmap: ImageBitmap, width: number, height: number): Pr
     for (let x = 0; x < W; x++) if (prob[y * W + x] > TEXT_PROB) hits[Math.floor(x / cs) + cy * width]++;
   }
   await session.release();
-  return Float32Array.from(hits, (h) => h / (cs * cs));
+  const n = width * height;
+  const color = new Float32Array(n * 3);
+  const edge = new Float32Array(n);
+  const lum = (i: number) => 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+  for (let y = 0; y < H; y++) {
+    const cy = Math.floor(y / cs);
+    for (let x = 0; x < W; x++) {
+      const c = Math.floor(x / cs) + cy * width;
+      const i = (y * W + x) * 4;
+      color[c * 3] += px[i];
+      color[c * 3 + 1] += px[i + 1];
+      color[c * 3 + 2] += px[i + 2];
+      const l = lum(i);
+      if (x + 1 < W) edge[c] += Math.abs(lum(i + 4) - l);
+      if (y + 1 < H) edge[c] += Math.abs(lum(i + W * 4) - l);
+    }
+  }
+  const area = cs * cs;
+  for (let c = 0; c < n * 3; c++) color[c] /= 255 * area;
+  for (let c = 0; c < n; c++) edge[c] /= 255 * area;
+  // Ink: pixels clearly darker than their cell.
+  const ink = new Float32Array(n * 3);
+  const inkCount = new Uint32Array(n);
+  for (let y = 0; y < H; y++) {
+    const cy = Math.floor(y / cs);
+    for (let x = 0; x < W; x++) {
+      const c = Math.floor(x / cs) + cy * width;
+      const i = (y * W + x) * 4;
+      const mean = 0.299 * color[c * 3] + 0.587 * color[c * 3 + 1] + 0.114 * color[c * 3 + 2];
+      if (lum(i) / 255 > mean - INK_CONTRAST) continue;
+      inkCount[c]++;
+      for (let k = 0; k < 3; k++) ink[c * 3 + k] += px[i + k] / 255;
+    }
+  }
+  for (let c = 0; c < n; c++) for (let k = 0; k < 3; k++) ink[c * 3 + k] = inkCount[c] ? ink[c * 3 + k] / inkCount[c] : -1;
+  return { text: Float32Array.from(hits, (h) => h / area), color, edge, ink };
 }
 
 async function analyse(bitmap: ImageBitmap, width: number, height: number) {
@@ -174,7 +223,7 @@ async function analyse(bitmap: ImageBitmap, width: number, height: number) {
   const ph = Math.max(16, Math.round((height / width) * pw));
   features = await dinoFeatures(bitmap, pw, ph);
   patches = pw * ph;
-  const text = await textShare(bitmap, width, height);
+  const { text, color, edge, ink } = await cellStats(bitmap, width, height);
   bitmap.close();
   post({ type: "progress", stage: "Grouping", done: 0, total: 1 });
   const patchClusters = kmeans(features, patches, DIM, CLUSTERS, 1);
@@ -196,9 +245,12 @@ async function analyse(bitmap: ImageBitmap, width: number, height: number) {
       clusters,
       clusterCount: CLUSTERS,
       text,
+      color,
+      edge,
+      ink,
       ms: performance.now() - t0,
     },
-    [clusters.buffer, text.buffer],
+    [clusters.buffer, text.buffer, color.buffer, edge.buffer, ink.buffer],
   );
 }
 

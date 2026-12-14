@@ -18,6 +18,8 @@ export interface AiState {
   analysis: Analysis | null;
   /** Label per cluster. */
   mapping: number[];
+  /** Why each cluster got its suggested label. */
+  reasons: string[];
   /** Whether a classifier trained on strokes decides the labels. */
   learned: boolean;
   progress: { stage: string; done: number; total: number } | null;
@@ -249,6 +251,7 @@ export default function TemplateEditor(props: Props) {
             <label
               key={k}
               className={`cluster ${highlight === k ? "active" : ""}`}
+              title={ai.reasons[k] ? `Suggested ${ai.reasons[k]}` : undefined}
               onMouseEnter={() => {
                 setHighlight(k);
                 setOverlay("clusters");

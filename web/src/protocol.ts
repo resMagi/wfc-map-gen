@@ -104,6 +104,12 @@ export type AnalyseFromWorker =
       clusterCount: number;
       /** Text share per template cell. */
       text: Float32Array;
+      /** Mean colour per template cell (rgb 0..1). */
+      color: Float32Array;
+      /** Drawing density per template cell. */
+      edge: Float32Array;
+      /** Mean ink colour per template cell (rgb 0..1, -1 = no ink). */
+      ink: Float32Array;
       ms: number;
     }
   | { type: "learned"; pred: Uint8Array; ms: number }

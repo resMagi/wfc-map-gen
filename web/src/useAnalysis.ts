@@ -19,7 +19,7 @@ interface Grids {
   excluded: Uint8Array;
 }
 
-const IDLE: AiState = { analysis: null, mapping: [], learned: false, progress: null, error: null };
+const IDLE: AiState = { analysis: null, mapping: [], reasons: [], learned: false, progress: null, error: null };
 
 /**
  * AI classification of an image template: runs the analysis worker, keeps
@@ -54,9 +54,9 @@ export function useAnalysis(apply: (grids: { classes: Uint8Array; excluded: Uint
           break;
         case "result": {
           if (!h || h.width !== msg.width || h.height !== msg.height) break; // template changed meanwhile
-          const analysis: Analysis = { ...msg, learned: null };
-          const mapping = suggestMapping(msg.clusters, msg.clusterCount, msg.text, h.classes, h.excluded);
-          setAi({ analysis, mapping, learned: false, progress: null, error: null });
+          const { mapping, reasons, clusters, clusterCount } = suggestMapping(msg, h.classes, h.excluded);
+          const analysis: Analysis = { ...msg, clusters, clusterCount, learned: null };
+          setAi({ analysis, mapping, reasons, learned: false, progress: null, error: null });
           recompose(analysis, cellLabels(analysis, mapping));
           break;
         }

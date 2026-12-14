@@ -26,7 +26,11 @@ Started as a TypeScript learning project; now a Rust/WebAssembly core with a Rea
   copied. A template editor lets you repaint classes and mark or unmark lettering by hand, then relearn.
 - **AI classification, in the browser**: for maps in any colour scheme. *Analyse with AI* computes DINOv2-small image
   features for the whole map and groups similar-looking parts (k-means); a PP-OCR text detector finds lettering. Each
-  group gets a suggested label (terrain, *Lettering* or *Lines & symbols*) that you can change with one click. Paint a
+  group gets a suggested label (terrain, *Lettering* or *Lines & symbols*) that you can change with one click. The
+  suggestions don't depend on a colour scheme: text from the detector, water as the clearly bluer part of the map
+  (groups that are half water are the coastline), drawings by their amount of ink relative to the plain land, forest
+  by green ink (a group mixing trees and mountains is split), lakes as small enclosed water. Hover a group for the
+  reason. Paint a
   few strokes where it is wrong and *Learn from my strokes* trains a small classifier on the image features and relabels
   the whole map. Lettering and lines are never copied; their terrain is taken from the surroundings. Nothing is
   uploaded: the models run in a Web Worker with onnxruntime-web; the image model (25 MB) is downloaded once from

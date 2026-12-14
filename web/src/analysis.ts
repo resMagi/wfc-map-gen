@@ -1,7 +1,7 @@
 // Turns the AI analysis of a template (feature clusters, text detector) into
 // the template's class grid and exclusion flags. Pure functions, see
 // analysis.test.ts.
-import { FOREST, GRASS, HILLS, MOUNTAIN, NUM_CLASSES } from "./terrain";
+import { BEACH, DEEP_WATER, FOREST, GRASS, HILLS, MOUNTAIN, NUM_CLASSES, SHALLOW_WATER } from "./terrain";
 
 /** Labels beyond the terrain classes: never copied into a generated map. */
 export const LETTERING = NUM_CLASSES;
@@ -28,6 +28,12 @@ export interface Analysis {
   clusterCount: number;
   /** Share of each cell the text detector marks as text (0..1). */
   text: Float32Array;
+  /** Mean colour per cell (rgb 0..1). */
+  color: Float32Array;
+  /** Drawing density per cell. */
+  edge: Float32Array;
+  /** Mean ink colour per cell (rgb 0..1, -1 = no ink). */
+  ink: Float32Array;
   /** Label per cell predicted from strokes, if trained. */
   learned: Uint8Array | null;
 }
@@ -54,32 +60,303 @@ const TEXT_CLUSTER = 0.3;
 
 const isDrawing = (label: number) => label === FOREST || label === HILLS || label === MOUNTAIN;
 
+/** Minimum blueness gap between water and land cells. */
+const WATER_GAP = 0.15;
+/** Water share above which a cluster is water, below one minus it land; between is coast. */
+const WATER_CLUSTER = 0.65;
+/** A land cluster with this many times the plain land's drawing density is a drawing... */
+const DRAWING_FACTOR = 1.6;
+/** ...and with this many times, a full drawing (mountains); below it a light one (hills). */
+const STRONG_DRAWING = 2.5;
+/** Ink greenness above the map's typical ink that marks drawn forest. */
+const FOREST_GREEN = 0.06;
+/** A drawing cluster with less than this share of green-ink cells (or more than one minus it) is not split. */
+const MIXED = 0.15;
+/** Smallest split-off cluster, as a share of the map. */
+const MIN_SPLIT = 0.002;
+/** Water areas smaller than this share of the map (and off the map edge) are lakes. */
+const LAKE_SIZE = 0.02;
+/** Append the measurements to the reasons. */
+const DEBUG = false;
+
+export interface Suggestion {
+  /** The clusters, with mixed drawing clusters split by ink colour. */
+  clusters: Uint8Array;
+  clusterCount: number;
+  /** Label per cluster. */
+  mapping: number[];
+  /** Why, per cluster (shown as a tooltip). */
+  reasons: string[];
+}
+
+type Stats = Pick<Analysis, "width" | "height" | "clusters" | "clusterCount" | "text" | "color" | "edge" | "ink">;
+
+const pct = (v: number) => `${Math.round(v * 100)}%`;
+
 /**
- * Suggest a label per cluster: lettering when the text detector fires on most
- * of it, otherwise the class the colour heuristic gave most of its cells.
+ * Two-group split of `values` (Otsu): the threshold and the gap between the
+ * two groups' means.
  */
-export function suggestMapping(
-  clusters: Uint8Array,
-  clusterCount: number,
-  text: Float32Array,
-  heuristic: Uint8Array,
-  heuristicExcluded: Uint8Array,
-): number[] {
-  const votes = Array.from({ length: clusterCount }, () => new Array<number>(NUM_LABELS).fill(0));
-  const size = new Array<number>(clusterCount).fill(0);
-  const textCells = new Array<number>(clusterCount).fill(0);
-  for (let i = 0; i < clusters.length; i++) {
-    const k = clusters[i];
+export function otsu(values: ArrayLike<number>, lo = -1, hi = 1, bins = 200): { threshold: number; gap: number } {
+  const hist = new Float64Array(bins);
+  const sums = new Float64Array(bins);
+  let total = 0;
+  let sum = 0;
+  for (let i = 0; i < values.length; i++) {
+    const v = values[i];
+    if (!Number.isFinite(v)) continue;
+    const b = Math.max(0, Math.min(bins - 1, Math.floor(((v - lo) / (hi - lo)) * bins)));
+    hist[b]++;
+    sums[b] += v;
+    total++;
+    sum += v;
+  }
+  let best = { score: -1, threshold: hi, gap: 0 };
+  let w0 = 0;
+  let s0 = 0;
+  for (let b = 0; b < bins - 1; b++) {
+    w0 += hist[b];
+    s0 += sums[b];
+    const w1 = total - w0;
+    if (w0 === 0 || w1 === 0) continue;
+    const m0 = s0 / w0;
+    const m1 = (sum - s0) / w1;
+    const score = w0 * w1 * (m1 - m0) ** 2;
+    if (score > best.score) best = { score, threshold: lo + ((b + 1) / bins) * (hi - lo), gap: m1 - m0 };
+  }
+  return { threshold: best.threshold, gap: best.gap };
+}
+
+/**
+ * Suggest a label per cluster from cues that hold for maps in most styles:
+ * - lettering: the text detector fires on much of the cluster;
+ * - water: cells clearly bluer than the rest of the map (two-group split);
+ *   clusters that are part water, part land are the coastline;
+ * - drawings: much more ink than the plain land; drawings with green ink are
+ *   forest, the others mountains (or what the colour rules say, if no ink is green);
+ * - lakes and rivers: water in small areas enclosed by land.
+ * Falls back to the colour rules where a cue is missing.
+ */
+export function suggestMapping(a: Stats, heuristic: Uint8Array, heuristicExcluded: Uint8Array): Suggestion {
+  const K = a.clusterCount;
+  const n = a.width * a.height;
+  const size = new Array<number>(K).fill(0);
+  const textCells = new Array<number>(K).fill(0);
+  const edge = new Array<number>(K).fill(0);
+  const votes = Array.from({ length: K }, () => new Array<number>(NUM_LABELS).fill(0));
+  for (let i = 0; i < n; i++) {
+    const k = a.clusters[i];
     size[k]++;
-    if (text[i] > TEXT_CELL) textCells[k]++;
+    if (a.text[i] > TEXT_CELL) textCells[k]++;
+    edge[k] += a.edge[i];
     votes[k][heuristicExcluded[i] === Excluded.Lettering ? LETTERING : heuristic[i]]++;
   }
-  return votes.map((v, k) => {
-    if (size[k] > 0 && textCells[k] / size[k] > TEXT_CLUSTER) return LETTERING;
-    let best = GRASS;
-    for (let c = 0; c < NUM_LABELS; c++) if (v[c] > v[best]) best = c;
-    return best;
-  });
+  for (let k = 0; k < K; k++) if (size[k]) edge[k] /= size[k];
+  const majority = (k: number, among: number[]) => among.reduce((best, c) => (votes[k][c] > votes[k][best] ? c : best));
+
+  const mapping = new Array<number>(K).fill(GRASS);
+  const reasons = new Array<string>(K).fill("");
+  const ids = [...Array(K).keys()].filter((k) => size[k] > 0);
+
+  // 1. Lettering.
+  const lettering = new Set<number>();
+  for (const k of ids) {
+    const share = textCells[k] / size[k];
+    if (share > TEXT_CLUSTER) {
+      lettering.add(k);
+      mapping[k] = LETTERING;
+      reasons[k] = `text detected on ${pct(share)} of it`;
+    }
+  }
+  const rest = ids.filter((k) => !lettering.has(k));
+
+  // 2. Water vs land, per cell: two-group split by blueness.
+  const blue = new Float32Array(n);
+  for (let i = 0; i < n; i++) blue[i] = lettering.has(a.clusters[i]) ? NaN : a.color[i * 3 + 2] - a.color[i * 3];
+  const split = otsu(blue);
+  const byColour = split.gap >= WATER_GAP;
+  const waterCell = new Uint8Array(n);
+  const waterShare = new Array<number>(K).fill(0);
+  if (byColour) {
+    for (let i = 0; i < n; i++) if (blue[i] > split.threshold) waterCell[i] = 1;
+  } else {
+    for (let i = 0; i < n; i++) if (isWater(heuristic[i])) waterCell[i] = 1;
+  }
+  for (let i = 0; i < n; i++) waterShare[a.clusters[i]] += waterCell[i];
+  for (const k of ids) waterShare[k] /= size[k];
+  const how = byColour ? "bluer than the land" : "water by the colour rules";
+  const water = rest.filter((k) => waterShare[k] >= WATER_CLUSTER);
+  const coast = rest.filter((k) => waterShare[k] > 1 - WATER_CLUSTER && waterShare[k] < WATER_CLUSTER);
+  const land = rest.filter((k) => waterShare[k] <= 1 - WATER_CLUSTER);
+  for (const k of coast) {
+    mapping[k] = BEACH;
+    reasons[k] = `coastline: ${pct(waterShare[k])} water, the rest land`;
+  }
+
+  // 3. Land: plain vs drawings, by drawing density relative to the plain land.
+  const byEdge = land.slice().sort((x, y) => edge[x] - edge[y]);
+  const half = land.reduce((t, k) => t + size[k], 0) / 2;
+  let acc = 0;
+  let plainEdge = 0;
+  for (const k of byEdge) {
+    acc += size[k];
+    plainEdge = edge[k];
+    if (acc >= half) break;
+  }
+  const drawings = land.filter((k) => edge[k] > plainEdge * DRAWING_FACTOR);
+  const plain = land.filter((k) => !drawings.includes(k));
+  for (const k of plain) {
+    mapping[k] = GRASS;
+    reasons[k] = "plain land";
+  }
+
+  // Green ink marks forest. A drawing cluster can mix trees and mountains
+  // (both are "drawings" to the image model): its green-ink cells become a
+  // cluster of their own.
+  const green = smoothInkGreen(a);
+  const finite = Array.from(green).filter(Number.isFinite).sort((x, y) => x - y);
+  const inkBase = finite.length ? finite[Math.floor(finite.length / 2)] : 0;
+  const isGreen = (i: number) => green[i] > inkBase + FOREST_GREEN;
+  const clusters = a.clusters.slice();
+  const greenCells = new Array<number>(K).fill(0);
+  const inkCells = new Array<number>(K).fill(0);
+  for (let i = 0; i < n; i++) {
+    if (!Number.isFinite(green[i])) continue;
+    inkCells[clusters[i]]++;
+    if (isGreen(i)) greenCells[clusters[i]]++;
+  }
+  const forest: number[] = [];
+  const other: number[] = [];
+  let count = K;
+  for (const k of drawings) {
+    const share = greenCells[k] / Math.max(1, inkCells[k]);
+    if (share >= 1 - MIXED) forest.push(k);
+    else if (share <= MIXED || greenCells[k] < MIN_SPLIT * n) other.push(k);
+    else {
+      const id = count++;
+      for (let i = 0; i < n; i++) if (clusters[i] === k && isGreen(i)) clusters[i] = id;
+      size.push(greenCells[k]);
+      size[k] -= greenCells[k];
+      edge.push(edge[k]);
+      votes.push(votes[k].slice());
+      forest.push(id);
+      other.push(k);
+    }
+  }
+  for (const k of forest) {
+    mapping[k] = FOREST;
+    reasons[k] = "drawing in green ink";
+  }
+  for (const k of other) {
+    if (forest.length > 0) {
+      const light = edge[k] < plainEdge * STRONG_DRAWING;
+      mapping[k] = light ? HILLS : MOUNTAIN;
+      reasons[k] = `${light ? "light drawing" : "drawing"}, ink not green`;
+    } else {
+      // All ink has one colour: ask the colour rules what kind of drawing it is.
+      mapping[k] = majority(k, [MOUNTAIN, HILLS, FOREST]);
+      if (votes[k][mapping[k]] < size[k] * 0.2) mapping[k] = MOUNTAIN;
+      reasons[k] = "drawing; kind by the colour rules";
+    }
+  }
+  for (let k = K; k < count; k++) {
+    ids.push(k);
+    waterShare.push(0);
+  }
+
+  // 4. Water: open sea vs lakes and rivers.
+  const lake = smallEnclosed(waterCell, a.width, a.height, Math.max(4, LAKE_SIZE * n));
+  const lakeCells = new Array<number>(count).fill(0);
+  const waterCells = new Array<number>(count).fill(0);
+  for (let i = 0; i < n; i++) {
+    lakeCells[clusters[i]] += lake[i];
+    waterCells[clusters[i]] += waterCell[i];
+  }
+  for (const k of water) {
+    const inLakes = lakeCells[k] / Math.max(1, waterCells[k]) > 0.5;
+    mapping[k] = inLakes ? SHALLOW_WATER : DEEP_WATER;
+    reasons[k] = how + (inLakes ? ", in small areas enclosed by land" : "");
+  }
+
+  for (const k of ids) {
+    reasons[k] = `${LABEL_NAMES[mapping[k]]}: ${reasons[k]}`;
+    if (DEBUG)
+      reasons[k] +=
+        ` [water ${pct(waterShare[k])} gap ${split.gap.toFixed(2)} edge ${edge[k].toFixed(3)}/${plainEdge.toFixed(3)}` +
+        ` green ${greenCells[k] ?? "-"}/${inkCells[k] ?? "-"} base ${inkBase.toFixed(3)}]`;
+  }
+  return { mapping, reasons, clusters, clusterCount: count };
+}
+
+/** Ink greenness per cell, averaged over the 3x3 cells of the same cluster that have ink; NaN = no ink. */
+export function smoothInkGreen(a: Pick<Analysis, "width" | "height" | "clusters" | "ink">): Float32Array {
+  const { width, height } = a;
+  const raw = new Float32Array(width * height);
+  for (let i = 0; i < raw.length; i++) {
+    const [r, g, b] = [a.ink[i * 3], a.ink[i * 3 + 1], a.ink[i * 3 + 2]];
+    raw[i] = r < 0 ? NaN : g - (r + b) / 2;
+  }
+  const out = new Float32Array(raw.length);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      const i = x + y * width;
+      if (!Number.isFinite(raw[i])) {
+        out[i] = NaN;
+        continue;
+      }
+      let sum = 0;
+      let m = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx;
+          const yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= width || yy >= height) continue;
+          const j = xx + yy * width;
+          if (a.clusters[j] !== a.clusters[i] || !Number.isFinite(raw[j])) continue;
+          sum += raw[j];
+          m++;
+        }
+      }
+      out[i] = sum / m;
+    }
+  }
+  return out;
+}
+
+const isWater = (c: number) => c === DEEP_WATER || c === SHALLOW_WATER;
+
+/** Cells of 4-connected components smaller than `maxSize` that don't touch the map edge. */
+export function smallEnclosed(mask: Uint8Array, width: number, height: number, maxSize: number): Uint8Array {
+  const out = new Uint8Array(mask.length);
+  const seen = new Uint8Array(mask.length);
+  const stack: number[] = [];
+  const comp: number[] = [];
+  for (let s = 0; s < mask.length; s++) {
+    if (!mask[s] || seen[s]) continue;
+    comp.length = 0;
+    let edge = false;
+    stack.push(s);
+    seen[s] = 1;
+    while (stack.length) {
+      const i = stack.pop()!;
+      comp.push(i);
+      const x = i % width;
+      const y = (i - x) / width;
+      if (x === 0 || y === 0 || x === width - 1 || y === height - 1) edge = true;
+      const visit = (j: number) => {
+        if (mask[j] && !seen[j]) {
+          seen[j] = 1;
+          stack.push(j);
+        }
+      };
+      if (x > 0) visit(i - 1);
+      if (x < width - 1) visit(i + 1);
+      if (y > 0) visit(i - width);
+      if (y < height - 1) visit(i + width);
+    }
+    if (!edge && comp.length < maxSize) for (const i of comp) out[i] = 1;
+  }
+  return out;
 }
 
 /** Per-cell label from the cluster mapping, or the learned prediction. */
@@ -247,6 +524,10 @@ export const CLUSTER_COLORS: [number, number, number][] = [
   [170, 255, 195],
   [128, 128, 0],
   [0, 0, 128],
+  [255, 215, 180],
+  [100, 100, 100],
+  [255, 250, 200],
+  [0, 70, 30],
 ];
 
 export const LABEL_NAMES = ["Open sea", "Shallow water", "Beach", "Grassland", "Forest", "Hills", "Mountains", "Lettering", "Lines & symbols"];
