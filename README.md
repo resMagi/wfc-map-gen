@@ -24,6 +24,13 @@ Started as a TypeScript learning project; now a Rust/WebAssembly core with a Rea
 - **Your own template map**: load a map image (parchment style: light paper, teal water, ink drawings). It is split into
   cells and classified automatically; lettering, roads and symbols on open land are detected and marked so they are never
   copied. A template editor lets you repaint classes and mark or unmark lettering by hand, then relearn.
+- **AI classification, in the browser**: for maps in any colour scheme. *Analyse with AI* computes DINOv2-small image
+  features for the whole map and groups similar-looking parts (k-means); a PP-OCR text detector finds lettering. Each
+  group gets a suggested label (terrain, *Lettering* or *Lines & symbols*) that you can change with one click. Paint a
+  few strokes where it is wrong and *Learn from my strokes* trains a small classifier on the image features and relabels
+  the whole map. Lettering and lines are never copied; their terrain is taken from the surroundings. Nothing is
+  uploaded: the models run in a Web Worker with onnxruntime-web; the image model (25 MB) is downloaded once from
+  Hugging Face and cached.
 - **Rendering in the template's art style** (no diffusion): every output cell is filled with pixels from a template cell
   of the same class neighbourhood, preferring the cell the solver actually copied, joined along minimum-error seams
   (image quilting). Ink drawings are never mirrored. Exports at full template resolution.
@@ -50,15 +57,21 @@ core/   Rust crate (wfc-core), compiled to WebAssembly with wasm-pack
   classify.rs map image -> class grid + lettering/ink flags
   synth.rs    texture-by-numbers renderer (template patches, min-error seams)
   regions.rs  regional density budgets (quantile-mapped block targets, ridge/patch fields)
+  ml.rs       k-means and a linear classifier for the AI analysis
 web/    Vite + React + TypeScript
   wfc.worker.ts   runs the WASM solver in a Web Worker, streams progress
+  analyse.worker.ts  DINOv2 features + text detector (onnxruntime-web), clustering, training
+  analysis.ts     clusters/labels/text -> class grid and exclusion flags
   constraints.ts  drawing layer -> per-cell allowed classes
   render.ts       canvas rendering, symbols, overlays
   density.ts      template/map area shares
   TemplateEditor.tsx  class and lettering editor for image templates
 ```
 
-The solver works on a **semantic grid** (deep/shallow water, beach, grassland, forest, hills, mountains). Rules come
+The whole app is static: it can be hosted on any static host (GitHub Pages, Cloudflare Pages, Netlify) without a
+backend. `npm run build` writes it to `web/dist`.
+
+The solver works on a **semantic grid** (open sea, shallow water, beach, grassland, forest, hills, mountains). Rules come
 either from the built-in noise terrain or from a classified map image; the image's pixels are then used to render the
 result. No template images are shipped with the repository: use a map you have the rights to.
 
@@ -102,14 +115,21 @@ With mise the same steps are tasks: `mise run dev`, `mise run build`, `mise run 
 3. ~~Template upload with automatic classification and editor~~
 4. ~~Render with image patches from the template instead of flat colours~~
 5. ~~Regional density budgets (mountain ranges instead of scattered peaks)~~
-6. Softer chunk edges, sub-cell coastlines, brightness matching between patches
-7. Rivers as path constraints, label layer with generated names, magic brush with new constraints
+6. ~~AI classification for any map style (DINOv2 groups, text detector, learning from strokes)~~
+7. Softer chunk edges, sub-cell coastlines, brightness matching between patches
+8. Rivers as path constraints, label layer with generated names, magic brush with new constraints
 
 ## Acknowledgments
 
 - [Maxim Gumin](https://github.com/mxgmn/WaveFunctionCollapse): the original WFC algorithm
 - Paul Merrell: model synthesis and modifying in blocks
 - [Boris the Brave](https://www.boristhebrave.com/): DeBroglie and many WFC write-ups
+- [DINOv2](https://github.com/facebookresearch/dinov2) (Apache-2.0), ONNX export by
+  [Xenova/dinov2-small](https://huggingface.co/Xenova/dinov2-small)
+- [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR) PP-OCRv3 text detector (Apache-2.0), ONNX conversion from
+  [RapidOCR](https://github.com/RapidAI/RapidOCR); shipped in `web/public/models/`
+- Few-shot map segmentation with foundation-model features follows
+  [Few-Shot Segmentation of Historical Maps via Linear Probing of Vision Foundation Models](https://arxiv.org/abs/2506.21826)
 
 ## License
 

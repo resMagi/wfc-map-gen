@@ -1,11 +1,28 @@
 import { useEffect, useRef, useState } from "react";
+import {
+  CLUSTER_COLORS,
+  Excluded,
+  LABEL_NAMES,
+  LETTERING,
+  LINES,
+  USABLE,
+  type Analysis,
+} from "./analysis";
 import { stampLine, type Point } from "./constraints";
 import { CLASS_COLORS, CLASS_NAMES, NUM_CLASSES } from "./terrain";
 
-/** Template cell flags, see `core/src/classify.rs`. */
-export const Excluded = { Usable: 0, Lettering: 1, NoMirror: 2 } as const;
+type EditTool = { kind: "class"; cls: number } | { kind: "mark"; label: number } | { kind: "unmark" };
+type Overlay = "classes" | "clusters" | "text" | "none";
 
-type EditTool = { kind: "class"; cls: number } | { kind: "mark" } | { kind: "unmark" };
+export interface AiState {
+  analysis: Analysis | null;
+  /** Label per cluster. */
+  mapping: number[];
+  /** Whether a classifier trained on strokes decides the labels. */
+  learned: boolean;
+  progress: { stage: string; done: number; total: number } | null;
+  error: string | null;
+}
 
 interface Props {
   image: ImageBitmap;
@@ -15,9 +32,16 @@ interface Props {
   classes: Uint8Array;
   /** Edited in place. */
   excluded: Uint8Array;
+  /** Label per cell the user painted (NO_STROKE = none). Edited in place. */
+  strokes: Uint8Array;
   dirty: boolean;
+  ai: AiState;
   onEdit: () => void;
   onApply: () => void;
+  onAnalyse: () => void;
+  onMapping: (cluster: number, label: number) => void;
+  onLearn: () => void;
+  onForget: () => void;
 }
 
 /**
@@ -25,11 +49,13 @@ interface Props {
  * repainted, and lettering marked so it is never copied into a result.
  */
 export default function TemplateEditor(props: Props) {
-  const { image, width, height, classes, excluded } = props;
-  const [tool, setTool] = useState<EditTool>({ kind: "mark" });
+  const { image, width, height, classes, excluded, strokes, ai } = props;
+  const analysis = ai.analysis;
+  const [tool, setTool] = useState<EditTool>({ kind: "mark", label: LETTERING });
   const [brush, setBrush] = useState(2);
   const [opacity, setOpacity] = useState(0.45);
-  const [showClasses, setShowClasses] = useState(true);
+  const [overlay, setOverlay] = useState<Overlay>("classes");
+  const [highlight, setHighlight] = useState<number | null>(null);
   const [version, setVersion] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const last = useRef<Point | null>(null);
@@ -46,21 +72,28 @@ export default function TemplateEditor(props: Props) {
     g.imageSmoothingEnabled = true;
     g.drawImage(image, 0, 0, c.width, c.height);
 
-    const overlay = new ImageData(width, height);
-    const d = overlay.data;
+    const layer = new ImageData(width, height);
+    const d = layer.data;
+    const a = Math.round(opacity * 255);
     for (let i = 0; i < width * height; i++) {
-      if (excluded[i] === Excluded.Lettering) {
-        d.set([200, 30, 30, 170], i * 4);
-      } else if (showClasses) {
+      if (overlay === "clusters" && analysis) {
+        const k = analysis.clusters[i];
+        if (highlight === null) d.set([...CLUSTER_COLORS[k % CLUSTER_COLORS.length], a], i * 4);
+        else if (k === highlight) d.set([255, 0, 200, 200], i * 4);
+      } else if (overlay === "text" && analysis) {
+        d.set([220, 20, 20, Math.round(Math.min(1, analysis.text[i] * 4) * 220)], i * 4);
+      } else if (excluded[i] === Excluded.Lettering) {
+        d.set(strokes[i] === LINES ? [40, 40, 220, 170] : [200, 30, 30, 170], i * 4);
+      } else if (overlay === "classes") {
         const [r, gr, b] = CLASS_COLORS[classes[i]] ?? [0, 0, 0];
-        d.set([r, gr, b, Math.round(opacity * 255)], i * 4);
+        d.set([r, gr, b, a], i * 4);
       }
     }
     const o = new OffscreenCanvas(width, height);
-    o.getContext("2d")!.putImageData(overlay, 0, 0);
+    o.getContext("2d")!.putImageData(layer, 0, 0);
     g.imageSmoothingEnabled = false;
     g.drawImage(o, 0, 0, c.width, c.height);
-  }, [image, width, height, classes, excluded, cell, opacity, showClasses, version]);
+  }, [image, width, height, classes, excluded, strokes, cell, opacity, overlay, highlight, analysis, version]);
 
   const toCell = (e: React.PointerEvent<HTMLCanvasElement>): Point => {
     const r = e.currentTarget.getBoundingClientRect();
@@ -76,10 +109,18 @@ export default function TemplateEditor(props: Props) {
     stampLine(mask, { width, height }, prev, p, brush, 1);
     for (let i = 0; i < mask.length; i++) {
       if (!mask[i]) continue;
-      if (tool.kind === "class") classes[i] = tool.cls;
-      else if (tool.kind === "mark") excluded[i] = Excluded.Lettering;
-      // Unmarked cells may still hold ink: keep them unmirrored to be safe.
-      else excluded[i] = Excluded.NoMirror;
+      if (tool.kind === "class") {
+        classes[i] = tool.cls;
+        strokes[i] = tool.cls;
+        if (excluded[i] === Excluded.Lettering) excluded[i] = Excluded.NoMirror;
+      } else if (tool.kind === "mark") {
+        excluded[i] = Excluded.Lettering;
+        strokes[i] = tool.label;
+      } else {
+        // Unmarked cells may still hold ink: keep them unmirrored to be safe.
+        excluded[i] = Excluded.NoMirror;
+        strokes[i] = USABLE;
+      }
     }
     setVersion((v) => v + 1);
     props.onEdit();
@@ -87,21 +128,33 @@ export default function TemplateEditor(props: Props) {
 
   const counts = new Array(NUM_CLASSES).fill(0);
   let marked = 0;
+  let painted = 0;
   for (let i = 0; i < width * height; i++) {
     counts[classes[i]]++;
     if (excluded[i] === Excluded.Lettering) marked++;
+    if (strokes[i] < LABEL_NAMES.length || strokes[i] === USABLE) painted++;
   }
+  const clusterSize = analysis ? new Array<number>(analysis.clusterCount).fill(0) : [];
+  if (analysis) for (const k of analysis.clusters) clusterSize[k]++;
+  const p = ai.progress;
 
   return (
     <div className="editor">
       <div className="editor-tools">
         <div className="tools wide">
           <button
-            className={tool.kind === "mark" ? "active" : ""}
-            title="Mark lettering, roads and symbols: these cells are never copied into a generated map"
-            onClick={() => setTool({ kind: "mark" })}
+            className={tool.kind === "mark" && tool.label === LETTERING ? "active" : ""}
+            title="Mark lettering: these cells are never copied into a generated map"
+            onClick={() => setTool({ kind: "mark", label: LETTERING })}
           >
             Mark lettering
+          </button>
+          <button
+            className={tool.kind === "mark" && tool.label === LINES ? "active" : ""}
+            title="Mark roads, borders and symbols: these cells are never copied into a generated map"
+            onClick={() => setTool({ kind: "mark", label: LINES })}
+          >
+            Mark lines
           </button>
           <button
             className={tool.kind === "unmark" ? "active" : ""}
@@ -142,15 +195,81 @@ export default function TemplateEditor(props: Props) {
           />
         </label>
         <label className="check">
-          <input type="checkbox" checked={showClasses} onChange={(e) => setShowClasses(e.target.checked)} />
-          Show classes
+          Overlay{" "}
+          <select value={overlay} onChange={(e) => setOverlay(e.target.value as Overlay)}>
+            <option value="classes">Classes</option>
+            <option value="clusters" disabled={!analysis}>
+              AI groups
+            </option>
+            <option value="text" disabled={!analysis}>
+              Detected text
+            </option>
+            <option value="none">Lettering only</option>
+          </select>
         </label>
         <button className="primary" disabled={!props.dirty} onClick={props.onApply}>
           Apply &amp; relearn
         </button>
       </div>
+      <div className="ai">
+        <button className="primary" disabled={!!p} onClick={props.onAnalyse}>
+          {analysis ? "Analyse again" : "Analyse with AI"}
+        </button>
+        {p ? (
+          <span className="muted">
+            {p.stage}
+            {p.total > 0 &&
+              (p.stage.startsWith("Downloading")
+                ? ` ${(p.done / 1e6).toFixed(1)} / ${(p.total / 1e6).toFixed(1)} MB`
+                : ` ${p.done} / ${p.total}`)}
+            …
+          </span>
+        ) : analysis ? (
+          <>
+            <button
+              disabled={painted === 0}
+              title="Train a classifier on your strokes (class brushes, lettering and lines) and relabel the whole map"
+              onClick={props.onLearn}
+            >
+              Learn from my strokes{painted > 0 ? ` (${painted} cells)` : ""}
+            </button>
+            {ai.learned && <button onClick={props.onForget}>Back to groups</button>}
+          </>
+        ) : (
+          <span className="muted">
+            Groups similar-looking parts of the map and finds text, all in your browser. The first run downloads a 25
+            MB model.
+          </span>
+        )}
+        {ai.error && <span className="error-text">{ai.error}</span>}
+      </div>
+      {analysis && !ai.learned && (
+        <div className="clusters">
+          {clusterSize.map((size, k) => (
+            <label
+              key={k}
+              className={`cluster ${highlight === k ? "active" : ""}`}
+              onMouseEnter={() => {
+                setHighlight(k);
+                setOverlay("clusters");
+              }}
+              onMouseLeave={() => setHighlight(null)}
+            >
+              <i style={{ background: `rgb(${CLUSTER_COLORS[k % CLUSTER_COLORS.length].join(",")})` }} />
+              <span>{((size / (width * height)) * 100).toFixed(1)}%</span>
+              <select value={ai.mapping[k]} onChange={(e) => props.onMapping(k, Number(e.target.value))}>
+                {LABEL_NAMES.map((n, l) => (
+                  <option key={n} value={l}>
+                    {n}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ))}
+        </div>
+      )}
       <p className="muted help">
-        {width}×{height} cells · {marked} marked as lettering ·{" "}
+        {width}×{height} cells · {marked} not copied (lettering, lines) ·{" "}
         {CLASS_NAMES.map((n, c) => `${n} ${((counts[c] / (width * height)) * 100).toFixed(1)}%`).join(" · ")}
       </p>
       <div className="canvas-wrap">

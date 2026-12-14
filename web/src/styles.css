@@ -63,3 +63,45 @@ canvas.map.template-view { image-rendering: auto; cursor: crosshair; }
 .shares td { padding: 2px 0; text-align: right; }
 .shares td:first-child { text-align: left; }
 .shares td.off { color: #a33a2a; }
+
+.ai {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 0;
+}
+.error-text {
+  color: #b3261e;
+}
+.clusters {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 4px 10px;
+  margin-bottom: 6px;
+}
+.cluster {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+.cluster.active {
+  background: rgba(0, 0, 0, 0.08);
+}
+.cluster i {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  flex: none;
+}
+.cluster span {
+  width: 38px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.cluster select {
+  flex: 1;
+}

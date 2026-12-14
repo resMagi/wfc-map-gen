@@ -4,6 +4,7 @@
 //! The `wasm_bindgen` wrappers below are what the web app uses.
 
 pub mod classify;
+pub mod ml;
 pub mod model;
 pub mod noise;
 pub mod regions;
@@ -303,6 +304,27 @@ impl WfcTemplate {
         }
         Ok(out)
     }
+}
+
+/// Spherical k-means over `n` feature rows of length `d`; cluster per row.
+#[wasm_bindgen]
+pub fn kmeans(data: &[f32], n: usize, d: usize, k: usize, seed: u32) -> Vec<u32> {
+    ml::kmeans(data, n, d, k, 40, seed as u64)
+}
+
+/// Train a linear classifier on the rows with `labels >= 0` (weighted) and
+/// predict a class for every row.
+#[wasm_bindgen]
+pub fn train_classifier(
+    data: &[f32],
+    n: usize,
+    d: usize,
+    labels: &[i32],
+    weights: &[f32],
+    classes: usize,
+    seed: u32,
+) -> Vec<u8> {
+    ml::train_and_predict(data, n, d, labels, weights, classes, seed as u64)
 }
 
 /// Built-in noise sample map (class grid).

@@ -4,6 +4,7 @@ import { classShares, countClasses, UNREGULATED } from "./density";
 import type { FromWorker, RunState, Stats, TemplateSource, ToWorker } from "./protocol";
 import { classesToImage, renderMap, type RegionPlan } from "./render";
 import TemplateEditor from "./TemplateEditor";
+import { useAnalysis } from "./useAnalysis";
 import { CLASS_COLORS, CLASS_NAMES, Paint } from "./terrain";
 
 type Tool = "land" | "water" | "mountain" | "forest" | "erase" | "island" | "lake" | "magic";
@@ -133,6 +134,11 @@ export default function App() {
   const worker = useRef<Worker | null>(null);
   const tplRef = useRef(tpl);
   tplRef.current = tpl;
+  const ai = useAnalysis(({ classes, excluded }) => {
+    setTpl((t) => t && { ...t, classes, excluded });
+    setTplDirty(true);
+  });
+  const resetAi = ai.reset;
   const fileRef = useRef<HTMLInputElement>(null);
   const runId = useRef(0);
   const pendingRandom = useRef(false);
@@ -196,6 +202,7 @@ export default function App() {
               excluded: msg.excluded,
             },
           );
+          resetAi(msg);
           setTplDirty(false);
           setTplVersion((v) => v + 1);
           break;
@@ -256,6 +263,10 @@ export default function App() {
     if (!workerReady) return;
     if (useImage && !tpl) return;
     const t = tplRef.current;
+    if (imageMode && t && t.classes.length === 0) {
+      setModelInfo(null); // still being classified
+      return;
+    }
     const source: TemplateSource =
       imageMode && t
         ? { kind: "image", classes: t.classes.slice(), excluded: t.excluded.slice() }
@@ -745,16 +756,22 @@ export default function App() {
               </button>
             </div>
           )}
-          {tab === "template" && imageMode && tpl ? (
+          {tab === "template" && imageMode && tpl && tpl.width > 0 ? (
             <TemplateEditor
               image={tpl.bitmap}
               width={tpl.width}
               height={tpl.height}
               classes={tpl.classes}
               excluded={tpl.excluded}
+              strokes={ai.strokes.current}
               dirty={tplDirty}
+              ai={ai.ai}
               onEdit={() => setTplDirty(true)}
               onApply={applyTemplateEdits}
+              onAnalyse={() => void ai.analyse(tpl.file)}
+              onMapping={ai.setMapping}
+              onLearn={ai.learn}
+              onForget={ai.forget}
             />
           ) : (
           <>

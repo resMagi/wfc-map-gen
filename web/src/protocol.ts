@@ -84,3 +84,27 @@ export type FromWorker =
   | { type: "plan"; id: number; plan: Float64Array; width: number; height: number; blockSize: number }
   | { type: "landMask"; mask: Uint8Array }
   | { type: "error"; message: string };
+
+/** Messages to the AI analysis worker (analyse.worker.ts). */
+export type AnalyseToWorker =
+  | { type: "analyse"; bitmap: ImageBitmap; width: number; height: number }
+  /** Train on patch labels (-1 = none) and predict a label per patch. */
+  | { type: "learn"; labels: Int32Array; weights: Float32Array; classes: number; seed: number };
+
+export type AnalyseFromWorker =
+  | { type: "progress"; stage: string; done: number; total: number }
+  | {
+      type: "result";
+      width: number;
+      height: number;
+      patchWidth: number;
+      patchHeight: number;
+      /** Cluster per template cell. */
+      clusters: Uint8Array;
+      clusterCount: number;
+      /** Text share per template cell. */
+      text: Float32Array;
+      ms: number;
+    }
+  | { type: "learned"; pred: Uint8Array; ms: number }
+  | { type: "error"; message: string };

@@ -8,7 +8,7 @@ export const HILLS = 5;
 export const MOUNTAIN = 6;
 export const NUM_CLASSES = 7;
 
-export const CLASS_NAMES = ["Deep water", "Shallow water", "Beach", "Grassland", "Forest", "Hills", "Mountains"];
+export const CLASS_NAMES = ["Open sea", "Shallow water", "Beach", "Grassland", "Forest", "Hills", "Mountains"];
 
 export const CLASS_COLORS: [number, number, number][] = [
   [62, 104, 135],
