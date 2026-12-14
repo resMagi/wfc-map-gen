@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   cellLabels,
   compose,
+  drawnCells,
   NO_STROKE,
   NUM_LABELS,
   patchesToCells,
@@ -21,15 +22,18 @@ interface Grids {
 
 /** Share of the most unusual cells per class that is not copied. */
 const DEFAULT_SKIP = 0.1;
+/** Gaps (cells) closed inside forests and mountain ranges. */
+const DEFAULT_SMOOTH = 2;
 
-const IDLE: AiState = { analysis: null, mapping: [], reasons: [], skipUnusual: DEFAULT_SKIP, learned: false, progress: null, error: null };
+const IDLE: AiState = { analysis: null, mapping: [], reasons: [], skipUnusual: DEFAULT_SKIP, smoothAreas: DEFAULT_SMOOTH, learned: false, progress: null, error: null };
 
 /**
  * AI classification of an image template: runs the analysis worker, keeps
  * the cluster mapping and the user's strokes, and writes the resulting class
- * grid and exclusion flags through `apply`.
+ * grid and exclusion flags through `apply`. `commit` is set for the results
+ * of an analysis or of learning, which are used for generating right away.
  */
-export function useAnalysis(apply: (grids: { classes: Uint8Array; excluded: Uint8Array }) => void) {
+export function useAnalysis(apply: (grids: { classes: Uint8Array; excluded: Uint8Array }, commit: boolean) => void) {
   const [ai, setAi] = useState<AiState>(IDLE);
   const aiRef = useRef(ai);
   aiRef.current = ai;
@@ -41,9 +45,16 @@ export function useAnalysis(apply: (grids: { classes: Uint8Array; excluded: Uint
   applyRef.current = apply;
 
   const skipRef = useRef(DEFAULT_SKIP);
-  const recompose = (a: Analysis, labels: Uint8Array) =>
+  const smoothRef = useRef(DEFAULT_SMOOTH);
+  const recompose = (a: Analysis, labels: Uint8Array, commit = false) =>
     applyRef.current(
-      compose(a.width, a.height, labels, a.text, strokes.current, { unusual: a.unusual, skipUnusual: skipRef.current }),
+      compose(a.width, a.height, labels, a.text, strokes.current, {
+        unusual: a.unusual,
+        skipUnusual: skipRef.current,
+        smoothAreas: smoothRef.current,
+        drawn: drawnCells(a),
+      }),
+      commit,
     );
 
   useEffect(() => () => worker.current?.terminate(), []);
@@ -60,10 +71,10 @@ export function useAnalysis(apply: (grids: { classes: Uint8Array; excluded: Uint
           break;
         case "result": {
           if (!h || h.width !== msg.width || h.height !== msg.height) break; // template changed meanwhile
-          const { mapping, reasons, clusters, clusterCount } = suggestMapping(msg, h.classes, h.excluded);
-          const analysis: Analysis = { ...msg, clusters, clusterCount, learned: null };
+          const { mapping, reasons, clusters, clusterCount, plainEdge } = suggestMapping(msg, h.classes, h.excluded);
+          const analysis: Analysis = { ...msg, clusters, clusterCount, plainEdge, learned: null };
           setAi((s) => ({ ...s, analysis, mapping, reasons, learned: false, progress: null, error: null }));
-          recompose(analysis, cellLabels(analysis, mapping));
+          recompose(analysis, cellLabels(analysis, mapping), true);
           break;
         }
         case "learned": {
@@ -71,7 +82,7 @@ export function useAnalysis(apply: (grids: { classes: Uint8Array; excluded: Uint
           if (!a) break;
           const analysis = { ...a, learned: patchesToCells(msg.pred, a) };
           setAi((s) => ({ ...s, analysis, learned: true, progress: null }));
-          recompose(analysis, analysis.learned);
+          recompose(analysis, analysis.learned, true);
           break;
         }
         case "error":
@@ -90,7 +101,7 @@ export function useAnalysis(apply: (grids: { classes: Uint8Array; excluded: Uint
   const reset = useCallback((grids: Grids) => {
     heuristic.current = { ...grids, classes: grids.classes.slice(), excluded: grids.excluded.slice() };
     strokes.current = new Uint8Array(grids.width * grids.height).fill(NO_STROKE);
-    setAi({ ...IDLE, skipUnusual: skipRef.current });
+    setAi({ ...IDLE, skipUnusual: skipRef.current, smoothAreas: smoothRef.current });
   }, []);
 
   const analyse = async (file: Blob) => {
@@ -135,8 +146,15 @@ export function useAnalysis(apply: (grids: { classes: Uint8Array; excluded: Uint
     skipRef.current = skip;
     setAi((s) => ({ ...s, skipUnusual: skip }));
     const { analysis: a, mapping } = aiRef.current;
-    if (a) recompose(a, cellLabels(a, mapping));
+    if (a) recompose(a, a.learned ?? cellLabels(a, mapping));
   };
 
-  return { ai, strokes, reset, analyse, setMapping, learn, forget, setSkipUnusual };
+  const setSmoothAreas = (r: number) => {
+    smoothRef.current = r;
+    setAi((s) => ({ ...s, smoothAreas: r }));
+    const { analysis: a, mapping } = aiRef.current;
+    if (a) recompose(a, a.learned ?? cellLabels(a, mapping));
+  };
+
+  return { ai, strokes, reset, analyse, setMapping, learn, forget, setSkipUnusual, setSmoothAreas };
 }

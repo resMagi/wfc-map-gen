@@ -22,6 +22,8 @@ export interface AiState {
   reasons: string[];
   /** Share of the most unusual cells per class that is not copied. */
   skipUnusual: number;
+  /** Gaps (cells) closed inside forests and mountain ranges, 0 = off. */
+  smoothAreas: number;
   /** Whether a classifier trained on strokes decides the labels. */
   learned: boolean;
   progress: { stage: string; done: number; total: number } | null;
@@ -47,6 +49,7 @@ interface Props {
   onLearn: () => void;
   onForget: () => void;
   onSkipUnusual: (skip: number) => void;
+  onSmoothAreas: (r: number) => void;
 }
 
 /**
@@ -212,8 +215,13 @@ export default function TemplateEditor(props: Props) {
             <option value="none">Lettering only</option>
           </select>
         </label>
-        <button className="primary" disabled={!props.dirty} onClick={props.onApply}>
-          Apply &amp; relearn
+        <button
+          className="primary"
+          disabled={!props.dirty}
+          onClick={props.onApply}
+          title="Rebuild the generator's rules from these classes. Happens by itself after an analysis, when you go back to the map or press Generate"
+        >
+          {props.dirty ? "Use for generating" : "In use for generating"}
         </button>
       </div>
       <div className="ai">
@@ -253,6 +261,22 @@ export default function TemplateEditor(props: Props) {
                 step={0.02}
                 value={ai.skipUnusual}
                 onChange={(e) => props.onSkipUnusual(Number(e.target.value))}
+              />
+            </label>
+            <label
+              className="slider inline"
+              title="Treat forests, hills and mountains as areas: the paper between nearby trees or peaks counts as part of the area, and stray specks are dropped. 0 = classify cell by cell"
+            >
+              <span>
+                Smooth areas <b>{ai.smoothAreas}</b>
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={5}
+                step={1}
+                value={ai.smoothAreas}
+                onChange={(e) => props.onSmoothAreas(Number(e.target.value))}
               />
             </label>
           </>

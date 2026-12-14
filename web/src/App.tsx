@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { buildConstraints, dilate, fillOutline, stampLine, type Point } from "./constraints";
-import { classShares, countClasses, UNREGULATED } from "./density";
+import { classShares, countClasses, UNREGULATED, withShare } from "./density";
 import type { FromWorker, RunState, Stats, TemplateSource, ToWorker } from "./protocol";
 import { classesToImage, renderMap, type RegionPlan } from "./render";
 import TemplateEditor from "./TemplateEditor";
@@ -40,6 +40,8 @@ interface Settings {
   slack: number;
   deepWater: number;
   unpaintedIsWater: boolean;
+  /** Generate with the drawing's constraints (off: ignore it without clearing it). */
+  useDrawing: boolean;
   speed: number;
   seed: number;
   landRatio: number;
@@ -64,6 +66,7 @@ const DEFAULTS: Settings = {
   slack: 1,
   deepWater: 6,
   unpaintedIsWater: true,
+  useDrawing: true,
   speed: 0,
   seed: 1,
   landRatio: 0.38,
@@ -106,6 +109,8 @@ export default function App() {
   const [modelInfo, setModelInfo] = useState<{ patterns: number; ms: number } | null>(null);
   const [sample, setSample] = useState<{ data: Uint8Array; width: number; height: number } | null>(null);
   const [targets, setTargets] = useState<number[] | null>(null);
+  /** The user's own area shares, replacing the template's. */
+  const [customTargets, setCustomTargets] = useState<number[] | null>(null);
   const [counts, setCounts] = useState<Uint32Array | null>(null);
   const [tpl, setTpl] = useState<ImageTemplate | null>(null);
   const [useImage, setUseImage] = useState(false);
@@ -134,9 +139,13 @@ export default function App() {
   const worker = useRef<Worker | null>(null);
   const tplRef = useRef(tpl);
   tplRef.current = tpl;
-  const ai = useAnalysis(({ classes, excluded }) => {
+  const ai = useAnalysis(({ classes, excluded }, commit) => {
     setTpl((t) => t && { ...t, classes, excluded });
-    setTplDirty(true);
+    if (commit) {
+      // A fresh analysis is what the user wants to generate from.
+      setTplDirty(false);
+      setTplVersion((v) => v + 1);
+    } else setTplDirty(true);
   });
   const resetAi = ai.reset;
   const fileRef = useRef<HTMLInputElement>(null);
@@ -144,16 +153,31 @@ export default function App() {
   const pendingRandom = useRef(false);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
-  const targetsRef = useRef(targets);
-  targetsRef.current = targets;
+  const effectiveTargets = targets && (customTargets ?? targets);
+  const targetsRef = useRef(effectiveTargets);
+  targetsRef.current = effectiveTargets;
+  const tplDirtyRef = useRef(tplDirty);
+  tplDirtyRef.current = tplDirty;
+  /** Generate as soon as the model rebuilt from pending template edits is ready. */
+  const pendingGenerate = useRef(false);
   const imageModeRef = useRef(false);
   imageModeRef.current = useImage && tpl !== null;
 
   const send = (msg: ToWorker, transfer: Transferable[] = []) => worker.current?.postMessage(msg, transfer);
 
   const generate = useCallback(() => {
+    if (tplDirtyRef.current) {
+      // Template edits not used yet: rebuild the model first, then come back.
+      tplDirtyRef.current = false;
+      pendingGenerate.current = true;
+      setTplDirty(false);
+      setTplVersion((v) => v + 1);
+      return;
+    }
     const s = settingsRef.current;
-    const allowed = buildConstraints(paint.current, s, s.slack, s.unpaintedIsWater, s.deepWater);
+    const allowed = s.useDrawing
+      ? buildConstraints(paint.current, s, s.slack, s.unpaintedIsWater, s.deepWater)
+      : new Uint32Array(s.width * s.height);
     runId.current += 1;
     setError(null);
     setRunState("running");
@@ -210,6 +234,10 @@ export default function App() {
           setModelInfo({ patterns: msg.patternCount, ms: msg.ms });
           setSample({ data: msg.sample, width: msg.sampleWidth, height: msg.sampleHeight });
           setTargets(classShares(countClasses(msg.sample)));
+          if (pendingGenerate.current) {
+            pendingGenerate.current = false;
+            generate();
+          }
           break;
         case "progress":
           if (msg.id !== runId.current) break;
@@ -251,6 +279,7 @@ export default function App() {
           setRunState("failed");
           setRendering(false);
           setTplLoading(false);
+          pendingGenerate.current = false;
           break;
       }
     };
@@ -310,7 +339,7 @@ export default function App() {
         art: showArt ? art.bitmap : null,
         plan: showPlan ? plan : null,
       },
-      { cellPx: settings.cellPx, showPaint, showChunks, showSymbols: showSymbols && runState === "done" },
+      { cellPx: settings.cellPx, showPaint: showPaint && settings.useDrawing, showChunks, showSymbols: showSymbols && runState === "done" },
     );
     const pts = lasso.current;
     if (pts && pts.length > 1) {
@@ -325,7 +354,7 @@ export default function App() {
       ctx.stroke();
       ctx.setLineDash([]);
     }
-  }, [classes, chunks, width, height, settings.cellPx, showPaint, showChunks, showSymbols, runState, tool, showArt, art, showPlan, plan]);
+  }, [classes, chunks, width, height, settings.cellPx, showPaint, settings.useDrawing, showChunks, showSymbols, runState, tool, showArt, art, showPlan, plan]);
 
   useEffect(draw, [draw, paintVersion, tab]);
 
@@ -363,6 +392,7 @@ export default function App() {
   const onPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (tool === "magic" && runState !== "done" && runState !== "stopped") return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    if (tool !== "magic" && !settings.useDrawing) set("useDrawing", true);
     const p = toCell(e);
     if (tool === "island" || tool === "lake") {
       lasso.current = [p];
@@ -406,7 +436,8 @@ export default function App() {
   const randomMap = () => {
     const seed = randomSeed();
     set("seed", seed);
-    settingsRef.current = { ...settingsRef.current, seed };
+    setSettings((s) => ({ ...s, seed, useDrawing: true }));
+    settingsRef.current = { ...settingsRef.current, seed, useDrawing: true };
     pendingRandom.current = true;
     send({ type: "landMask", width, height, seed, landRatio: settings.landRatio });
   };
@@ -522,6 +553,13 @@ export default function App() {
               onChange={(v) => set("deepWater", v)}
             />
             <div className="row">
+              <label
+                className="check"
+                title="Off: generate freely, ignoring the drawing without clearing it. Drawing again turns it back on"
+              >
+                <input type="checkbox" checked={settings.useDrawing} onChange={(e) => set("useDrawing", e.target.checked)} />
+                Use drawing
+              </label>
               <button onClick={clearPaint}>Clear drawing</button>
             </div>
           </section>
@@ -677,7 +715,18 @@ export default function App() {
               step={4}
               onChange={(v) => set("regionSize", v)}
             />
-            <ShareTable targets={targets} counts={counts} />
+            <ShareTable
+              template={targets}
+              targets={effectiveTargets}
+              custom={customTargets !== null}
+              counts={counts}
+              onChange={(c, v) => {
+                if (!targets) return;
+                setCustomTargets(withShare(customTargets ?? targets, c, v));
+                if (settings.densityStrength === 0) set("densityStrength", 2);
+              }}
+              onReset={() => setCustomTargets(null)}
+            />
           </section>
 
           <section>
@@ -748,7 +797,13 @@ export default function App() {
           </div>
           {imageMode && (
             <div className="tabs">
-              <button className={tab === "map" ? "active" : ""} onClick={() => setTab("map")}>
+              <button
+                className={tab === "map" ? "active" : ""}
+                onClick={() => {
+                  if (tplDirty) applyTemplateEdits();
+                  setTab("map");
+                }}
+              >
                 Map
               </button>
               <button className={tab === "template" ? "active" : ""} onClick={() => setTab("template")}>
@@ -773,6 +828,7 @@ export default function App() {
               onLearn={ai.learn}
               onForget={ai.forget}
               onSkipUnusual={ai.setSkipUnusual}
+              onSmoothAreas={ai.setSmoothAreas}
             />
           ) : (
           <>
@@ -847,34 +903,76 @@ function NumberField(props: { label: string; value: number; min: number; max: nu
   );
 }
 
-function ShareTable({ targets, counts }: { targets: number[] | null; counts: Uint32Array | null }) {
+function ShareTable({
+  template,
+  targets,
+  custom,
+  counts,
+  onChange,
+  onReset,
+}: {
+  template: number[] | null;
+  targets: number[] | null;
+  custom: boolean;
+  counts: Uint32Array | null;
+  onChange: (cls: number, share: number) => void;
+  onReset: () => void;
+}) {
   const actual = counts ? classShares(counts) : null;
   return (
-    <table className="shares">
-      <thead>
-        <tr>
-          <th />
-          <th>Template</th>
-          <th>Map</th>
-        </tr>
-      </thead>
-      <tbody>
-        {CLASS_NAMES.map((name, c) =>
-          UNREGULATED.includes(c) ? null : (
-            <tr key={name}>
-              <td>
-                <i style={{ background: `rgb(${CLASS_COLORS[c].join(",")})` }} />
-                {name}
-              </td>
-              <td>{targets ? pct(targets[c]) : "–"}</td>
-              <td className={actual && targets ? deviation(actual[c], targets[c]) : ""}>
-                {actual ? pct(actual[c]) : "–"}
-              </td>
-            </tr>
-          ),
-        )}
-      </tbody>
-    </table>
+    <>
+      <table className="shares">
+        <thead>
+          <tr>
+            <th />
+            <th>Template</th>
+            <th title="Area share the generator aims for. Type a value to override the template; the other terrains make room">
+              Target
+            </th>
+            <th>Map</th>
+          </tr>
+        </thead>
+        <tbody>
+          {CLASS_NAMES.map((name, c) =>
+            UNREGULATED.includes(c) ? null : (
+              <tr key={name}>
+                <td>
+                  <i style={{ background: `rgb(${CLASS_COLORS[c].join(",")})` }} />
+                  {name}
+                </td>
+                <td>{template ? pct(template[c]) : "–"}</td>
+                <td>
+                  {targets ? (
+                    <input
+                      className={custom && template && Math.abs(targets[c] - template[c]) > 0.0005 ? "share custom" : "share"}
+                      type="number"
+                      min={0}
+                      max={100}
+                      step={0.5}
+                      value={Math.round(targets[c] * 1000) / 10}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        if (Number.isFinite(v)) onChange(c, Math.min(100, Math.max(0, v)) / 100);
+                      }}
+                    />
+                  ) : (
+                    "–"
+                  )}
+                </td>
+                <td className={actual && targets ? deviation(actual[c], targets[c]) : ""}>
+                  {actual ? pct(actual[c]) : "–"}
+                </td>
+              </tr>
+            ),
+          )}
+        </tbody>
+      </table>
+      {custom && (
+        <div className="row">
+          <button onClick={onReset}>Reset to template</button>
+        </div>
+      )}
+    </>
   );
 }
 

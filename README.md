@@ -21,6 +21,7 @@ Started as a TypeScript learning project; now a Rust/WebAssembly core with a Rea
 - **Backtracking and local resets**: contradictions are undone chronologically; if that stalls, a region around the
   conflict is reset and solved again.
 - **Magic reroll brush**: paint over a finished map to regenerate just that area, keeping everything else.
+- **Use drawing** toggle: generate freely without the drawn constraints, without clearing them.
 - **Your own template map**: load a map image (parchment style: light paper, teal water, ink drawings). It is split into
   cells and classified automatically; lettering, roads and symbols on open land are detected and marked so they are never
   copied. A template editor lets you repaint classes and mark or unmark lettering by hand, then relearn.
@@ -33,7 +34,11 @@ Started as a TypeScript learning project; now a Rust/WebAssembly core with a Rea
   reason. The most unusual cells of every terrain (many pixels in colours that are rare in their group or
   on the whole map: stray letters, dotted lines, symbols) are not copied either; *Skip unusual* sets the share. Paint a
   few strokes where it is wrong and *Learn from my strokes* trains a small classifier on the image features and relabels
-  the whole map. Lettering and lines are never copied; their terrain is taken from the surroundings. Nothing is
+  the whole map. Lettering and lines are never copied; their terrain is taken from the surroundings. *Smooth areas*
+  treats forests, hills and mountains as areas rather than single symbols: only cells with ink of their own count, the
+  paper between nearby trees or peaks joins the area (morphological closing), thin lines such as rivers and roads drop
+  out (opening), and stray specks are not copied. The result is used for generating right away; later edits are
+  applied when you go back to the map or press Generate. Nothing is
   uploaded: the models run in a Web Worker with onnxruntime-web; the image model (25 MB) is downloaded once from
   Hugging Face and cached.
 - **Rendering in the template's art style** (no diffusion): every output cell is filled with pixels from a template cell
@@ -41,7 +46,8 @@ Started as a TypeScript learning project; now a Rust/WebAssembly core with a Rea
   (image quilting). Ink drawings are never mirrored. Exports at full template resolution.
 - **Density control**: the area share of each terrain (forest, hills, mountains, lakes, plains) is pulled towards the
   template's, early and throughout the run; under-represented terrain is seeded in open territory and grows from there.
-  Template vs. map shares are shown live.
+  Template vs. map shares are shown live, and each target can be overridden (the others make room); the template only
+  has so much material, so a share far above its own is not always reached.
 - **Regional budgets**: the map is split into blocks with their own targets, so terrain is concentrated the way it is
   in the template (most areas without mountains, a few dense ones) instead of sprinkled evenly. Where the dense blocks
   go is decided by noise: a ridged field for mountains and hills, which lines them up into ranges, plain patches for

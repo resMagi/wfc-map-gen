@@ -38,6 +38,14 @@ export interface Analysis {
   unusual: Float32Array;
   /** Label per cell predicted from strokes, if trained. */
   learned: Uint8Array | null;
+  /** Drawing density of plain land (see Suggestion). */
+  plainEdge: number;
+}
+
+/** Cells with a drawing of their own: drawing density well above plain land. */
+export function drawnCells(a: Pick<Analysis, "edge" | "plainEdge">): Uint8Array {
+  const limit = a.plainEdge * DRAWING_FACTOR;
+  return Uint8Array.from(a.edge, (e) => (e > limit ? 1 : 0));
 }
 
 /** Template cell -> index into the patch grid (nearest patch). */
@@ -89,6 +97,8 @@ export interface Suggestion {
   mapping: number[];
   /** Why, per cluster (shown as a tooltip). */
   reasons: string[];
+  /** Drawing density of plain land; a cell needs DRAWING_FACTOR times this to count as drawn. */
+  plainEdge: number;
 }
 
 type Stats = Pick<Analysis, "width" | "height" | "clusters" | "clusterCount" | "text" | "color" | "edge" | "ink">;
@@ -287,7 +297,7 @@ export function suggestMapping(a: Stats, heuristic: Uint8Array, heuristicExclude
         ` [water ${pct(waterShare[k])} gap ${split.gap.toFixed(2)} edge ${edge[k].toFixed(3)}/${plainEdge.toFixed(3)}` +
         ` green ${greenCells[k] ?? "-"}/${inkCells[k] ?? "-"} base ${inkBase.toFixed(3)}]`;
   }
-  return { mapping, reasons, clusters, clusterCount: count };
+  return { mapping, reasons, clusters, clusterCount: count, plainEdge };
 }
 
 /** Ink greenness per cell, averaged over the 3x3 cells of the same cluster that have ink; NaN = no ink. */
@@ -382,7 +392,7 @@ export function compose(
   strokes: Uint8Array,
   options: ComposeOptions = {},
 ): { classes: Uint8Array; excluded: Uint8Array } {
-  const { textDilate = 1, unusual, skipUnusual = 0 } = options;
+  const { textDilate = 1, unusual, skipUnusual = 0, smoothAreas: areaRadius = 0, drawn } = options;
   const n = width * height;
   const label = labels.slice();
   // Text detector on top of the clusters.
@@ -441,6 +451,7 @@ export function compose(
     if (y < height - 1) visit(i + width);
   }
   if (queue.length === 0) classes.fill(GRASS);
+  if (areaRadius > 0) smoothAreas(classes, excluded, width, height, areaRadius, forced, drawn);
 
   // The most unusual cells of every class are not copied either: stray
   // letters, symbols, line crossings, misclassified bits. Their class stays.
@@ -468,6 +479,140 @@ export interface ComposeOptions {
   unusual?: Float32Array;
   /** Share of the most unusual cells per class that is not copied (0..1). */
   skipUnusual?: number;
+  /** Treat forest, hills and mountains as areas: close gaps up to this many cells (0 = off). */
+  smoothAreas?: number;
+  /** Cells with a drawing of their own (see drawnCells); used by smoothAreas. */
+  drawn?: Uint8Array;
+}
+
+/** Terrain drawn as symbols on paper, in order of precedence when areas overlap. */
+const AREA_CLASSES = [MOUNTAIN, HILLS, FOREST];
+
+/**
+ * Turn scattered drawing cells into areas. A forest is drawn as trees with
+ * paper between them, so classified cell by cell it falls apart into specks
+ * the generator copies as such; a group of the image model can also lump
+ * the land around mountains (rivers, roads) in with them.
+ *
+ * 1. With `drawn`, an area cell needs a drawing of its own; the rest of its
+ *    group becomes plain land.
+ * 2. Per area class, a morphological closing with radius `r` claims the
+ *    plain land between nearby symbols: the paper inside a forest counts as
+ *    forest.
+ * 3. An opening with radius 1 removes what is thinner than 3 cells: rivers,
+ *    roads and borders are lines, not areas.
+ * 4. Areas with fewer than r×r drawn cells are stray specks.
+ *
+ * Drawn cells removed in 3 or 4 become plain land that is never copied (their
+ * pixels still show the drawing). Water is never claimed, and cells the user
+ * painted (`keep`) stay as they are. Edits in place.
+ */
+export function smoothAreas(
+  classes: Uint8Array,
+  excluded: Uint8Array,
+  width: number,
+  height: number,
+  r: number,
+  keep: Uint8Array,
+  drawn?: Uint8Array,
+): void {
+  const n = width * height;
+  const isArea = (i: number) => AREA_CLASSES.includes(classes[i]);
+  const originalExcluded = excluded.slice();
+  const drop = (i: number) => {
+    if (keep[i]) return;
+    const ink = drawn ? drawn[i] : 1;
+    classes[i] = GRASS;
+    // Paper the closing claimed goes back to what it was; a drawing is never copied as plain land.
+    excluded[i] = ink && wasArea[i] ? Excluded.Lettering : originalExcluded[i];
+  };
+  const wasArea = Uint8Array.from(classes, (c) => (AREA_CLASSES.includes(c) ? 1 : 0));
+  // 1. Only cells with ink of their own seed an area.
+  if (drawn) {
+    for (let i = 0; i < n; i++) {
+      if (wasArea[i] && !drawn[i] && !keep[i]) {
+        classes[i] = GRASS;
+        wasArea[i] = 0;
+      }
+    }
+  }
+  // 2. Closing.
+  const claimed = new Uint8Array(n);
+  for (const c of AREA_CLASSES) {
+    const mask = Uint8Array.from(classes, (v) => (v === c ? 1 : 0));
+    const closed = erode(dilate(mask, width, height, r), width, height, r, true);
+    for (let i = 0; i < n; i++) {
+      if (closed[i] && classes[i] === GRASS && !claimed[i] && !keep[i]) {
+        classes[i] = c;
+        claimed[i] = 1;
+        if (excluded[i] === Excluded.Usable) excluded[i] = Excluded.NoMirror;
+      }
+    }
+  }
+  // 3. Opening of all areas together (a forest at the foot of a range is still an area).
+  const union = Uint8Array.from({ length: n }, (_, i) => (isArea(i) ? 1 : 0));
+  const opened = dilate(erode(union, width, height, 1), width, height, 1);
+  for (let i = 0; i < n; i++) if (union[i] && !opened[i]) drop(i);
+  // 4. Specks.
+  const minArea = Math.max(2, r * r);
+  const seen = new Uint8Array(n);
+  const stack: number[] = [];
+  for (let s = 0; s < n; s++) {
+    if (seen[s] || !isArea(s)) continue;
+    const comp: number[] = [];
+    seen[s] = 1;
+    stack.push(s);
+    while (stack.length) {
+      const i = stack.pop()!;
+      comp.push(i);
+      const x = i % width;
+      const y = (i - x) / width;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx;
+          const yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= width || yy >= height) continue;
+          const j = xx + yy * width;
+          if (!seen[j] && isArea(j)) {
+            seen[j] = 1;
+            stack.push(j);
+          }
+        }
+      }
+    }
+    // Size counts drawn cells only: the closing must not make a speck big.
+    let size = 0;
+    for (const i of comp) size += wasArea[i];
+    if (size < minArea) for (const i of comp) drop(i);
+  }
+}
+
+/**
+ * Square erosion of a 0/1 mask. `outside` says whether cells beyond the
+ * edge count as set: yes for closing (gaps at the edge close too), no for
+ * opening (a line along the edge is no area; real areas grow back).
+ */
+export function erode(mask: Uint8Array, width: number, height: number, r: number, outside = false): Uint8Array {
+  const out = new Uint8Array(mask.length);
+  for (let y = 0; y < height; y++) {
+    for (let x = 0; x < width; x++) {
+      if (!mask[x + y * width]) continue;
+      let all = outside || (x >= r && y >= r && x + r < width && y + r < height);
+      for (let dy = -r; all && dy <= r; dy++) {
+        for (let dx = -r; dx <= r; dx++) {
+          const xx = x + dx;
+          const yy = y + dy;
+          if (xx < 0 || yy < 0 || xx >= width || yy >= height) continue; // only reached when outside counts as set
+          if (!mask[xx + yy * width]) {
+            all = false;
+            break;
+          }
+        }
+      }
+      if (all) out[x + y * width] = 1;
+    }
+  }
+  return out;
 }
 
 /** Square dilation of a 0/1 mask. */

@@ -63,6 +63,8 @@ canvas.map.template-view { image-rendering: auto; cursor: crosshair; }
 .shares td { padding: 2px 0; text-align: right; }
 .shares td:first-child { text-align: left; }
 .shares td.off { color: #a33a2a; }
+.shares input.share { width: 54px; text-align: right; font: inherit; padding: 1px 3px; }
+.shares input.share.custom { border-color: #8a5a1c; background: #fbf1df; font-weight: 600; }
 
 .ai {
   display: flex;
