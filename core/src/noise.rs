@@ -2,9 +2,8 @@
 //! and for random land masks.
 
 fn hash(x: i32, y: i32, seed: u32) -> f64 {
-    let mut h = (x as u32).wrapping_mul(0x27D4_EB2D)
-        ^ (y as u32).wrapping_mul(0x1656_67B1)
-        ^ seed.wrapping_mul(0x9E37_79B9);
+    let mut h =
+        (x as u32).wrapping_mul(0x27D4_EB2D) ^ (y as u32).wrapping_mul(0x1656_67B1) ^ seed.wrapping_mul(0x9E37_79B9);
     h ^= h >> 15;
     h = h.wrapping_mul(0x85EB_CA6B);
     h ^= h >> 13;

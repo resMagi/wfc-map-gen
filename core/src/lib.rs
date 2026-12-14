@@ -66,7 +66,12 @@ impl WfcGenerator {
         chunk_noise: f64,
         copy_penalty: f64,
     ) -> WfcGenerator {
-        let params = Params { chunk_max, chunk_noise, copy_penalty, ..Params::default() };
+        let params = Params {
+            chunk_max,
+            chunk_noise,
+            copy_penalty,
+            ..Params::default()
+        };
         WfcGenerator {
             solver: Solver::new(Rc::clone(&model.inner), width, height, seed as u64, params),
             model: Rc::clone(&model.inner),
@@ -148,7 +153,13 @@ impl WfcGenerator {
         self.solver
             .source_map()
             .into_iter()
-            .map(|p| if p < 0 { -1 } else { (p as usize % sw + (p as usize / sw) * template_width) as i32 })
+            .map(|p| {
+                if p < 0 {
+                    -1
+                } else {
+                    (p as usize % sw + (p as usize / sw) * template_width) as i32
+                }
+            })
             .collect()
     }
 
@@ -203,7 +214,14 @@ impl WfcTemplate {
             rgb.extend_from_slice(&c[..3]);
         }
         let a = classify::analyse(&rgb, width, height, cell_px);
-        Ok(WfcTemplate { width, height, cell_px, rgb, classes: a.classes, excluded: a.excluded })
+        Ok(WfcTemplate {
+            width,
+            height,
+            cell_px,
+            rgb,
+            classes: a.classes,
+            excluded: a.excluded,
+        })
     }
 
     #[wasm_bindgen(getter)]
@@ -249,7 +267,15 @@ impl WfcTemplate {
     /// Render a class grid in the template's style. `hints`: template cell
     /// per output cell (`WfcGenerator::template_sources`) or empty.
     /// Returns RGBA pixels of `w * cell_px` by `h * cell_px`.
-    pub fn render(&self, classes: &[u8], w: usize, h: usize, hints: &[i32], overlap: usize, seed: u32) -> Result<Vec<u8>, JsError> {
+    pub fn render(
+        &self,
+        classes: &[u8],
+        w: usize,
+        h: usize,
+        hints: &[i32],
+        overlap: usize,
+        seed: u32,
+    ) -> Result<Vec<u8>, JsError> {
         if classes.len() != w * h || (!hints.is_empty() && hints.len() != w * h) {
             return Err(JsError::new("render size mismatch"));
         }
@@ -263,7 +289,10 @@ impl WfcTemplate {
         };
         let p = synth::SynthParams {
             overlap,
-            flip_safe: (1 << terrain::DEEP_WATER) | (1 << terrain::SHALLOW_WATER) | (1 << terrain::BEACH) | (1 << terrain::GRASS),
+            flip_safe: (1 << terrain::DEEP_WATER)
+                | (1 << terrain::SHALLOW_WATER)
+                | (1 << terrain::BEACH)
+                | (1 << terrain::GRASS),
             samples: 48,
             seed: seed as u64,
         };

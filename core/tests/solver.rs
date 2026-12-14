@@ -22,7 +22,10 @@ fn solve(s: &mut Solver) {
 #[test]
 fn unconstrained_run_completes_consistently() {
     let m = model(3);
-    let params = Params { chunk_max: 1, ..Params::default() };
+    let params = Params {
+        chunk_max: 1,
+        ..Params::default()
+    };
     let mut s = Solver::new(m, 48, 32, 1, params);
     s.set_constraints(&vec![0; 48 * 32]).unwrap();
     solve(&mut s);
@@ -54,7 +57,13 @@ fn island_mask_gives_closed_island() {
             let dx = (x as f64 - 32.0) / 20.0;
             let dy = (y as f64 - 24.0) / 14.0;
             let d = (dx * dx + dy * dy).sqrt();
-            allowed[x + y * w] = if d < 0.92 { LAND_MASK } else if d > 1.08 { WATER_MASK } else { 0 };
+            allowed[x + y * w] = if d < 0.92 {
+                LAND_MASK
+            } else if d > 1.08 {
+                WATER_MASK
+            } else {
+                0
+            };
         }
     }
     let mut s = Solver::new(m, w, h, 3, Params::default());
@@ -134,7 +143,16 @@ fn density_control_moves_shares_towards_targets() {
     targets[HILLS as usize] = 0.15;
     targets[MOUNTAIN as usize] = 0.25;
     let mountain_share = |strength: f64| {
-        let mut s = Solver::new(Rc::clone(&m), w, h, 8, Params { density_strength: strength, ..Params::default() });
+        let mut s = Solver::new(
+            Rc::clone(&m),
+            w,
+            h,
+            8,
+            Params {
+                density_strength: strength,
+                ..Params::default()
+            },
+        );
         s.set_constraints(&vec![LAND_MASK; w * h]).unwrap();
         s.set_class_targets(&targets);
         solve(&mut s);
@@ -177,11 +195,20 @@ fn bench_large_map() {
                     let (x, y) = (i % w, i / w);
                     let near_coast = (x.saturating_sub(1)..(x + 2).min(w))
                         .any(|xx| (y.saturating_sub(1)..(y + 2).min(h)).any(|yy| mask[xx + yy * w] != mask[i]));
-                    if near_coast { 0 } else if mask[i] == 1 { LAND_MASK } else { WATER_MASK }
+                    if near_coast {
+                        0
+                    } else if mask[i] == 1 {
+                        LAND_MASK
+                    } else {
+                        WATER_MASK
+                    }
                 })
                 .collect();
             let t = Instant::now();
-            let params = Params { chunk_max, ..Params::default() };
+            let params = Params {
+                chunk_max,
+                ..Params::default()
+            };
             let mut s = Solver::new(Rc::clone(&m), w, h, 9, params);
             s.set_constraints(&allowed).unwrap();
             s.reset().unwrap();
@@ -207,7 +234,11 @@ fn regional_budgets_put_mountains_where_planned() {
     targets[HILLS as usize] = 0.05;
     targets[MOUNTAIN as usize] = 0.15;
     let run = |region_size: usize| {
-        let params = Params { density_strength: 2.0, region_size: 8, ..Params::default() };
+        let params = Params {
+            density_strength: 2.0,
+            region_size: 8,
+            ..Params::default()
+        };
         let mut s = Solver::new(Rc::clone(&m), w, h, 5, params);
         s.set_constraints(&vec![LAND_MASK; w * h]).unwrap();
         s.set_class_targets(&targets);
@@ -227,12 +258,19 @@ fn regional_budgets_put_mountains_where_planned() {
         let area = (0..w * h).filter(|&i| planned(i)).count() as f64 / (w * h) as f64;
         let cl = s.classes();
         let total = cl.iter().filter(|&&c| c == MOUNTAIN).count();
-        let inside = cl.iter().enumerate().filter(|&(i, &c)| c == MOUNTAIN && planned(i)).count();
+        let inside = cl
+            .iter()
+            .enumerate()
+            .filter(|&(i, &c)| c == MOUNTAIN && planned(i))
+            .count();
         assert!(total > 100, "only {total} mountain cells");
         // enrichment: share of mountains in planned blocks / their share of the area
         inside as f64 / total as f64 / area
     };
     let (off, on) = (run(0), run(8));
     eprintln!("mountain enrichment in planned blocks: without regions {off:.2}, with {on:.2}");
-    assert!(on > 1.8 && on > off * 1.5, "enrichment without regions {off:.2}, with {on:.2}");
+    assert!(
+        on > 1.8 && on > off * 1.5,
+        "enrichment without regions {off:.2}, with {on:.2}"
+    );
 }

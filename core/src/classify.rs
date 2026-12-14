@@ -65,7 +65,12 @@ pub fn analyse(rgb: &[u8], width: usize, height: usize, cell_px: usize) -> Analy
                     break;
                 }
             }
-            cells[cx + cy * width] = Cell { teal: teal as f64 / n, ink: ink as f64 / n, mid: mid as f64 / n, median };
+            cells[cx + cy * width] = Cell {
+                teal: teal as f64 / n,
+                ink: ink as f64 / n,
+                mid: mid as f64 / n,
+                median,
+            };
         }
     }
 
@@ -240,7 +245,10 @@ pub fn analyse(rgb: &[u8], width: usize, height: usize, cell_px: usize) -> Analy
             let near = (-2isize..=2).any(|dy| {
                 (-2isize..=2).any(|dx| {
                     let (x, y) = (cx as isize + dx, cy as isize + dy);
-                    x >= 0 && y >= 0 && x < width as isize && y < height as isize
+                    x >= 0
+                        && y >= 0
+                        && x < width as isize
+                        && y < height as isize
                         && feature(classes[x as usize + y as usize * width])
                 })
             });
@@ -278,10 +286,20 @@ mod tests {
                     (119, 148, 150) // water
                 } else if (12..16).contains(&cx) && (4..8).contains(&cy) {
                     // mountains: ink strokes over hatching
-                    if (x + y) % 4 == 0 { (40, 35, 30) } else if (x + 2 * y) % 3 == 0 { (150, 140, 120) } else { (235, 225, 203) }
+                    if (x + y) % 4 == 0 {
+                        (40, 35, 30)
+                    } else if (x + 2 * y) % 3 == 0 {
+                        (150, 140, 120)
+                    } else {
+                        (235, 225, 203)
+                    }
                 } else if (20..26).contains(&cx) && (3..8).contains(&cy) {
                     // forest: mostly mid-tone stipple
-                    if (x * 7 + y * 3) % 5 < 3 { (170, 161, 139) } else { (235, 225, 203) }
+                    if (x * 7 + y * 3) % 5 < 3 {
+                        (170, 161, 139)
+                    } else {
+                        (235, 225, 203)
+                    }
                 } else {
                     (235, 225, 203) // paper
                 };

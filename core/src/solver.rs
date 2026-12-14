@@ -326,8 +326,10 @@ impl Solver {
             }
             self.region_dirty[b] = false;
             let total = self.region_total[b];
-            let placed: f64 =
-                (0..nc).filter(|c| mask >> c & 1 == 1).map(|c| self.region_count[b * nc + c] as f64).sum();
+            let placed: f64 = (0..nc)
+                .filter(|c| mask >> c & 1 == 1)
+                .map(|c| self.region_count[b * nc + c] as f64)
+                .sum();
             // A block is small: let its own counts dominate only once a fair
             // part of it is decided.
             let prior = (0.25 * total).max(4.0);
@@ -367,7 +369,11 @@ impl Solver {
         let tc = self.targets[class];
         let at = |x: usize, y: usize| {
             let i = (x + y * self.rbw) * nc + class;
-            let planned = if tc > 0.0 { (self.region_targets[i] / tc).clamp(0.0, 1.0) } else { 1.0 };
+            let planned = if tc > 0.0 {
+                (self.region_targets[i] / tc).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
             self.region_mult[i].ln() + global * planned
         };
         let top = at(x0, y0) * (1.0 - tx) + at(x1, y0) * tx;
@@ -417,10 +423,24 @@ impl Solver {
         }
         let sample = self.m.sample_classes();
         let seed = (self.rng.next_u64() >> 32) as u32;
-        self.region_targets =
-            regions::plan(&sample, self.m.src_w, self.m.src_h, bs, self.rbw, self.rbh, &weight, &self.targets, seed);
+        self.region_targets = regions::plan(
+            &sample,
+            self.m.src_w,
+            self.m.src_h,
+            bs,
+            self.rbw,
+            self.rbh,
+            &weight,
+            &self.targets,
+            seed,
+        );
         self.region_total = (0..nb)
-            .map(|b| (0..nc).filter(|&c| self.targets[c] >= 0.0).map(|c| weight[b * nc + c]).fold(0.0, f64::max))
+            .map(|b| {
+                (0..nc)
+                    .filter(|&c| self.targets[c] >= 0.0)
+                    .map(|c| weight[b * nc + c])
+                    .fold(0.0, f64::max)
+            })
             .collect();
         self.region_count = vec![0; nb * nc];
         for cell in 0..self.w * self.h {
@@ -519,14 +539,21 @@ impl Solver {
                 } else {
                     (0..self.w * self.h)
                         .filter(|&c| {
-                            self.wave[c * wl..(c + 1) * wl].iter().zip(&reg_bits).any(|(a, b)| a & b != 0)
+                            self.wave[c * wl..(c + 1) * wl]
+                                .iter()
+                                .zip(&reg_bits)
+                                .any(|(a, b)| a & b != 0)
                         })
                         .count() as f64
                 };
                 self.plan_regions(&reg_bits);
                 self.best_progress = self.progress();
                 self.bt_since_progress = 0;
-                self.status = if self.undecided == 0 { Status::Done } else { Status::Running };
+                self.status = if self.undecided == 0 {
+                    Status::Done
+                } else {
+                    Status::Running
+                };
                 return Ok(());
             }
             // Relax constraints around the conflict and try again. The
@@ -597,7 +624,12 @@ impl Solver {
 
         let pattern = self.weighted_pick(cell);
         let mark = self.trail_cells.len();
-        self.decisions.push(Decision { mark, cell, pattern, chunk: None });
+        self.decisions.push(Decision {
+            mark,
+            cell,
+            pattern,
+            chunk: None,
+        });
         self.set_single(cell, pattern);
         self.push(cell);
         if self.propagate() {
@@ -765,7 +797,11 @@ impl Solver {
         let nc = self.m.num_classes;
         if self.region_mult.is_empty() {
             let lag = self.density.iter().copied().fold(1.0, f64::max);
-            return if lag > 2.0 { self.random_open_cell().map(|c| (c, lag)) } else { None };
+            return if lag > 2.0 {
+                self.random_open_cell().map(|c| (c, lag))
+            } else {
+                None
+            };
         }
         let mut best: Option<(usize, f64, f64)> = None;
         for _ in 0..16 {
@@ -814,7 +850,10 @@ impl Solver {
         (-1..=1).all(|dy| {
             (-1..=1).all(|dx| {
                 let (nx, ny) = (x + dx, y + dy);
-                nx < 0 || ny < 0 || nx >= self.w as isize || ny >= self.h as isize
+                nx < 0
+                    || ny < 0
+                    || nx >= self.w as isize
+                    || ny >= self.h as isize
                     || self.count[nx as usize + ny as usize * self.w] > 1
             })
         })
@@ -828,7 +867,10 @@ impl Solver {
             let open = (-1..=1).all(|dy| {
                 (-1..=1).all(|dx| {
                     let (nx, ny) = (x + dx, y + dy);
-                    nx < 0 || ny < 0 || nx >= self.w as isize || ny >= self.h as isize
+                    nx < 0
+                        || ny < 0
+                        || nx >= self.w as isize
+                        || ny >= self.h as isize
                         || self.count[nx as usize + ny as usize * self.w] > 1
                 })
             });
@@ -883,7 +925,12 @@ impl Solver {
                 }
                 if self.propagate() {
                     let pattern = self.pattern_at(cell).unwrap_or(0);
-                    self.decisions.push(Decision { mark, cell, pattern, chunk: Some(rect) });
+                    self.decisions.push(Decision {
+                        mark,
+                        cell,
+                        pattern,
+                        chunk: Some(rect),
+                    });
                     let id = self.next_chunk;
                     self.next_chunk += 1;
                     self.chunk_src.push((rect.x, rect.y, sx, sy));
@@ -915,7 +962,12 @@ impl Solver {
     fn find_source(&mut self, cx: usize, cy: usize, rw: usize, rh: usize) -> Option<(Rect, usize, usize)> {
         let ox = (cx as isize - self.rng.below(rw) as isize).clamp(0, (self.w - rw) as isize) as usize;
         let oy = (cy as isize - self.rng.below(rh) as isize).clamp(0, (self.h - rh) as isize) as usize;
-        let rect = Rect { x: ox, y: oy, w: rw, h: rh };
+        let rect = Rect {
+            x: ox,
+            y: oy,
+            w: rw,
+            h: rh,
+        };
         let (ax, ay) = (cx - ox, cy - oy);
         let anchor = cx + cy * self.w;
         let wl = self.wl;
@@ -1081,9 +1133,7 @@ impl Solver {
             self.bt_since_progress += 1;
             let contradiction = self.contradiction.take();
             if self.bt_since_progress > self.params.max_backtracks || self.decisions.is_empty() {
-                let center = contradiction
-                    .or(self.decisions.last().map(|d| d.cell))
-                    .unwrap_or(0);
+                let center = contradiction.or(self.decisions.last().map(|d| d.cell)).unwrap_or(0);
                 self.local_reset(center);
                 return;
             }
@@ -1174,7 +1224,11 @@ impl Solver {
         self.clear_history();
         self.best_progress = self.progress();
         self.bt_since_progress = 0;
-        self.status = if self.undecided == 0 { Status::Done } else { Status::Running };
+        self.status = if self.undecided == 0 {
+            Status::Done
+        } else {
+            Status::Running
+        };
     }
 
     fn forget_old_decisions(&mut self) {
@@ -1344,7 +1398,8 @@ impl Solver {
     fn record(&mut self, cell: usize) {
         let wl = self.wl;
         self.trail_cells.push(cell as u32);
-        self.trail_words.extend_from_slice(&self.wave[cell * wl..(cell + 1) * wl]);
+        self.trail_words
+            .extend_from_slice(&self.wave[cell * wl..(cell + 1) * wl]);
     }
 
     fn undo(&mut self, mark: usize) {
@@ -1376,7 +1431,11 @@ impl Solver {
             self.undecided += 1;
         }
         self.count[cell] = count;
-        let class = if count == 1 { self.m.class_of[first_bit(dom)] } else { 255 };
+        let class = if count == 1 {
+            self.m.class_of[first_bit(dom)]
+        } else {
+            255
+        };
         let old = self.cell_class[cell];
         if old != class {
             if old != 255 {
@@ -1446,8 +1505,7 @@ impl Solver {
     fn neighbor(&self, cell: usize, d: usize) -> Option<usize> {
         let x = (cell % self.w) as i32 + DX[d];
         let y = (cell / self.w) as i32 + DY[d];
-        (x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h)
-            .then(|| x as usize + y as usize * self.w)
+        (x >= 0 && y >= 0 && (x as usize) < self.w && (y as usize) < self.h).then(|| x as usize + y as usize * self.w)
     }
 
     fn for_square(&mut self, center: usize, radius: usize, mut f: impl FnMut(&mut Self, usize)) {
@@ -1521,7 +1579,11 @@ struct BitIter<'a> {
 
 impl<'a> BitIter<'a> {
     fn new(words: &'a [u64]) -> Self {
-        BitIter { words, k: 0, cur: words.first().copied().unwrap_or(0) }
+        BitIter {
+            words,
+            k: 0,
+            cur: words.first().copied().unwrap_or(0),
+        }
     }
 }
 

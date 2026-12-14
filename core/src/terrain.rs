@@ -17,8 +17,7 @@ pub const MOUNTAIN: u8 = 6;
 pub const NUM_CLASSES: usize = 7;
 
 pub const WATER_MASK: u32 = (1 << DEEP_WATER) | (1 << SHALLOW_WATER);
-pub const LAND_MASK: u32 =
-    (1 << BEACH) | (1 << GRASS) | (1 << FOREST) | (1 << HILLS) | (1 << MOUNTAIN);
+pub const LAND_MASK: u32 = (1 << BEACH) | (1 << GRASS) | (1 << FOREST) | (1 << HILLS) | (1 << MOUNTAIN);
 
 /// A smooth, layered terrain map generated from noise. Elevation bands give
 /// it a natural ordering (deep → shallow → beach → land → hills → mountain)

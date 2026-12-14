@@ -36,13 +36,7 @@ fn field_for(class: usize) -> Field {
 
 /// Per-block regulated share vectors of the template (blocks that are at
 /// least half regulated), with their weights.
-fn template_blocks(
-    template: &[u8],
-    tw: usize,
-    th: usize,
-    block: usize,
-    regulated: &[bool],
-) -> Vec<(f64, Vec<f64>)> {
+fn template_blocks(template: &[u8], tw: usize, th: usize, block: usize, regulated: &[bool]) -> Vec<(f64, Vec<f64>)> {
     let nc = regulated.len();
     let mut out = Vec::new();
     for by in 0..th.div_ceil(block) {
@@ -123,7 +117,12 @@ pub fn plan(
     let mut out = vec![-1.0; bw * bh * nc];
     // Cells per block that can hold any regulated class.
     let block_weight: Vec<f64> = (0..bw * bh)
-        .map(|b| (0..nc).filter(|&c| regulated[c]).map(|c| weight[b * nc + c]).fold(0.0, f64::max))
+        .map(|b| {
+            (0..nc)
+                .filter(|&c| regulated[c])
+                .map(|c| weight[b * nc + c])
+                .fold(0.0, f64::max)
+        })
         .collect();
     let total_weight: f64 = block_weight.iter().sum();
     let tpl = template_blocks(template, tw, th, block, &regulated);
@@ -170,7 +169,10 @@ pub fn plan(
         if sum > 0.0 {
             let want = targets[c] * total_weight;
             let mass = |k: f64| -> f64 {
-                order.iter().map(|&b| (share[b * nc + c] * k).min(MAX_BLOCK_SHARE) * block_weight[b]).sum()
+                order
+                    .iter()
+                    .map(|&b| (share[b * nc + c] * k).min(MAX_BLOCK_SHARE) * block_weight[b])
+                    .sum()
             };
             let (mut lo, mut hi) = (0.0, want / sum);
             while mass(hi) < want && hi < 1e6 {
@@ -188,7 +190,10 @@ pub fn plan(
             // If even full dense blocks cannot hold the target (few dense
             // template blocks, little room), spread the rest evenly.
             let with = |a: f64| -> f64 {
-                order.iter().map(|&b| (share[b * nc + c] * k + a).min(MAX_BLOCK_SHARE) * block_weight[b]).sum()
+                order
+                    .iter()
+                    .map(|&b| (share[b * nc + c] * k + a).min(MAX_BLOCK_SHARE) * block_weight[b])
+                    .sum()
             };
             let (mut lo, mut hi) = (0.0, if with(0.0) < want { MAX_BLOCK_SHARE } else { 0.0 });
             for _ in 0..50 {
@@ -210,13 +215,20 @@ pub fn plan(
             row.copy_from_slice(targets);
             continue;
         }
-        let others: f64 = (0..nc).filter(|&c| regulated[c] && c != filler).map(|c| share[b * nc + c]).sum();
+        let others: f64 = (0..nc)
+            .filter(|&c| regulated[c] && c != filler)
+            .map(|c| share[b * nc + c])
+            .sum();
         let scale = if others > 1.0 { 1.0 / others } else { 1.0 };
         for c in 0..nc {
             if !regulated[c] {
                 continue;
             }
-            row[c] = if c == filler { (1.0 - others).max(0.0) } else { share[b * nc + c] * scale };
+            row[c] = if c == filler {
+                (1.0 - others).max(0.0)
+            } else {
+                share[b * nc + c] * scale
+            };
         }
     }
     out
@@ -300,20 +312,50 @@ mod tests {
     fn dense_mountain_blocks_form_lines() {
         let (tpl, tw, th) = template();
         let (bw, bh) = (24, 24);
-        let p = plan(&tpl, tw, th, 8, bw, bh, &vec![64.0; bw * bh * NUM_CLASSES], &targets(), 9);
-        let dense: Vec<bool> = (0..bw * bh).map(|b| p[b * NUM_CLASSES + MOUNTAIN as usize] > 0.3).collect();
+        let p = plan(
+            &tpl,
+            tw,
+            th,
+            8,
+            bw,
+            bh,
+            &vec![64.0; bw * bh * NUM_CLASSES],
+            &targets(),
+            9,
+        );
+        let dense: Vec<bool> = (0..bw * bh)
+            .map(|b| p[b * NUM_CLASSES + MOUNTAIN as usize] > 0.3)
+            .collect();
         // Most dense blocks have a dense neighbour: ranges, not specks.
         let n = dense.iter().filter(|&&d| d).count();
         let connected = (0..bw * bh)
             .filter(|&b| dense[b])
             .filter(|&b| {
                 let (x, y) = (b % bw, b / bw);
-                [(0i32, 1i32), (1, 0), (0, -1), (-1, 0), (1, 1), (-1, -1), (1, -1), (-1, 1)].iter().any(|&(dx, dy)| {
+                [
+                    (0i32, 1i32),
+                    (1, 0),
+                    (0, -1),
+                    (-1, 0),
+                    (1, 1),
+                    (-1, -1),
+                    (1, -1),
+                    (-1, 1),
+                ]
+                .iter()
+                .any(|&(dx, dy)| {
                     let (nx, ny) = (x as i32 + dx, y as i32 + dy);
-                    nx >= 0 && ny >= 0 && (nx as usize) < bw && (ny as usize) < bh && dense[nx as usize + ny as usize * bw]
+                    nx >= 0
+                        && ny >= 0
+                        && (nx as usize) < bw
+                        && (ny as usize) < bh
+                        && dense[nx as usize + ny as usize * bw]
                 })
             })
             .count();
-        assert!(n > 3 && connected * 10 >= n * 8, "{connected}/{n} dense blocks connected");
+        assert!(
+            n > 3 && connected * 10 >= n * 8,
+            "{connected}/{n} dense blocks connected"
+        );
     }
 }

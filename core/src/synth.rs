@@ -92,9 +92,10 @@ impl Index {
                 if ex == 1 {
                     continue;
                 }
-                let safe = ex != 2 && (-1..=1).all(|dy| {
-                    (-1..=1).all(|dx| flip_safe >> label(t.classes, t.width, t.height, x + dx, y + dy) & 1 == 1)
-                });
+                let safe = ex != 2
+                    && (-1..=1).all(|dy| {
+                        (-1..=1).all(|dx| flip_safe >> label(t.classes, t.width, t.height, x + dx, y + dy) & 1 == 1)
+                    });
                 for (fx, fy) in [(false, false), (true, false), (false, true), (true, true)] {
                     if (fx || fy) && !safe {
                         continue;
@@ -125,8 +126,16 @@ fn block_in_bounds(t: &Template, c: Cand, ext_cells: i32) -> bool {
 #[inline]
 fn src_px(t: &Template, c: Cand, i: usize, j: usize) -> usize {
     let s = t.cell_px as i32;
-    let px = if c.fx { c.x * s + s - 1 - i as i32 } else { c.x * s + i as i32 };
-    let py = if c.fy { c.y * s + s - 1 - j as i32 } else { c.y * s + j as i32 };
+    let px = if c.fx {
+        c.x * s + s - 1 - i as i32
+    } else {
+        c.x * s + i as i32
+    };
+    let py = if c.fy {
+        c.y * s + s - 1 - j as i32
+    } else {
+        c.y * s + j as i32
+    };
     (px as usize + py as usize * t.width * t.cell_px) * 3
 }
 
@@ -142,14 +151,7 @@ fn step(c: Cand, dx: i32, dy: i32) -> Cand {
 /// Render `classes` (`w * h`) with template pixels. `hints` are optional
 /// template cell indices per output cell (e.g. the solver's source map);
 /// they are tried first. Returns RGB pixels of `w * cell_px` by `h * cell_px`.
-pub fn synthesize(
-    t: &Template,
-    classes: &[u8],
-    w: usize,
-    h: usize,
-    hints: Option<&[i32]>,
-    p: &SynthParams,
-) -> Vec<u8> {
+pub fn synthesize(t: &Template, classes: &[u8], w: usize, h: usize, hints: Option<&[i32]>, p: &SynthParams) -> Vec<u8> {
     let s = t.cell_px;
     let o = p.overlap.min(s / 2);
     let b = s + o;
@@ -192,7 +194,12 @@ pub fn synthesize(
             if let Some(hs) = hints {
                 let hpos = hs[cell];
                 if hpos >= 0 {
-                    let c = Cand { x: hpos as i32 % tw as i32, y: hpos as i32 / tw as i32, fx: false, fy: false };
+                    let c = Cand {
+                        x: hpos as i32 % tw as i32,
+                        y: hpos as i32 / tw as i32,
+                        fx: false,
+                        fy: false,
+                    };
                     if matches(c) {
                         cands.push((c, 0.6));
                     }
@@ -247,11 +254,19 @@ pub fn synthesize(
                         n += 1;
                     }
                 }
-                let cost = if n == 0 { rng.f64() } else { cost as f64 / n as f64 * mult };
+                let cost = if n == 0 {
+                    rng.f64()
+                } else {
+                    cost as f64 / n as f64 * mult
+                };
                 scored.push((cost, c));
             }
             let best = scored.iter().map(|s| s.0).fold(f64::MAX, f64::min);
-            let near: Vec<Cand> = scored.iter().filter(|s| s.0 <= best * 1.08 + 1e-9).map(|s| s.1).collect();
+            let near: Vec<Cand> = scored
+                .iter()
+                .filter(|s| s.0 <= best * 1.08 + 1e-9)
+                .map(|s| s.1)
+                .collect();
             let Some(&c) = near.get(rng.below(near.len().max(1))) else {
                 continue;
             };
@@ -273,8 +288,16 @@ pub fn synthesize(
                 }
             }
             // Minimum-error cuts through the overlaps.
-            let vcut = if has_left { min_cut(&err, b, o, true) } else { vec![0; b] };
-            let hcut = if has_top { min_cut(&err, b, o, false) } else { vec![0; b] };
+            let vcut = if has_left {
+                min_cut(&err, b, o, true)
+            } else {
+                vec![0; b]
+            };
+            let hcut = if has_top {
+                min_cut(&err, b, o, false)
+            } else {
+                vec![0; b]
+            };
             for j in 0..b {
                 for i in 0..b {
                     let new_left = !has_left || i >= vcut[j];
@@ -358,9 +381,21 @@ mod tests {
                 rgb[(px + py * tw * s) * 3] = c * 30;
             }
         }
-        let t = Template { classes: &classes, width: tw, height: th, rgb: &rgb, cell_px: s, excluded: &[] };
+        let t = Template {
+            classes: &classes,
+            width: tw,
+            height: th,
+            rgb: &rgb,
+            cell_px: s,
+            excluded: &[],
+        };
         let target = crate::terrain::sample_map(20, 12, 9);
-        let p = SynthParams { overlap: 2, flip_safe: 0b11, samples: 16, seed: 1 };
+        let p = SynthParams {
+            overlap: 2,
+            flip_safe: 0b11,
+            samples: 16,
+            seed: 1,
+        };
         let out = synthesize(&t, &target, 20, 12, None, &p);
         let mut wrong = 0;
         for y in 0..12 {
