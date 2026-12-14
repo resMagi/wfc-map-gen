@@ -19,7 +19,10 @@ interface Grids {
   excluded: Uint8Array;
 }
 
-const IDLE: AiState = { analysis: null, mapping: [], reasons: [], learned: false, progress: null, error: null };
+/** Share of the most unusual cells per class that is not copied. */
+const DEFAULT_SKIP = 0.1;
+
+const IDLE: AiState = { analysis: null, mapping: [], reasons: [], skipUnusual: DEFAULT_SKIP, learned: false, progress: null, error: null };
 
 /**
  * AI classification of an image template: runs the analysis worker, keeps
@@ -37,8 +40,11 @@ export function useAnalysis(apply: (grids: { classes: Uint8Array; excluded: Uint
   const applyRef = useRef(apply);
   applyRef.current = apply;
 
+  const skipRef = useRef(DEFAULT_SKIP);
   const recompose = (a: Analysis, labels: Uint8Array) =>
-    applyRef.current(compose(a.width, a.height, labels, a.text, strokes.current));
+    applyRef.current(
+      compose(a.width, a.height, labels, a.text, strokes.current, { unusual: a.unusual, skipUnusual: skipRef.current }),
+    );
 
   useEffect(() => () => worker.current?.terminate(), []);
 
@@ -56,7 +62,7 @@ export function useAnalysis(apply: (grids: { classes: Uint8Array; excluded: Uint
           if (!h || h.width !== msg.width || h.height !== msg.height) break; // template changed meanwhile
           const { mapping, reasons, clusters, clusterCount } = suggestMapping(msg, h.classes, h.excluded);
           const analysis: Analysis = { ...msg, clusters, clusterCount, learned: null };
-          setAi({ analysis, mapping, reasons, learned: false, progress: null, error: null });
+          setAi((s) => ({ ...s, analysis, mapping, reasons, learned: false, progress: null, error: null }));
           recompose(analysis, cellLabels(analysis, mapping));
           break;
         }
@@ -84,7 +90,7 @@ export function useAnalysis(apply: (grids: { classes: Uint8Array; excluded: Uint
   const reset = useCallback((grids: Grids) => {
     heuristic.current = { ...grids, classes: grids.classes.slice(), excluded: grids.excluded.slice() };
     strokes.current = new Uint8Array(grids.width * grids.height).fill(NO_STROKE);
-    setAi(IDLE);
+    setAi({ ...IDLE, skipUnusual: skipRef.current });
   }, []);
 
   const analyse = async (file: Blob) => {
@@ -125,5 +131,12 @@ export function useAnalysis(apply: (grids: { classes: Uint8Array; excluded: Uint
     recompose(analysis, cellLabels(analysis, mapping));
   };
 
-  return { ai, strokes, reset, analyse, setMapping, learn, forget };
+  const setSkipUnusual = (skip: number) => {
+    skipRef.current = skip;
+    setAi((s) => ({ ...s, skipUnusual: skip }));
+    const { analysis: a, mapping } = aiRef.current;
+    if (a) recompose(a, cellLabels(a, mapping));
+  };
+
+  return { ai, strokes, reset, analyse, setMapping, learn, forget, setSkipUnusual };
 }

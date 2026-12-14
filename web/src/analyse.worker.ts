@@ -31,6 +31,10 @@ const MAX_PATCHES = 200;
 /** Original image pixels per patch: DINOv2 needs some context per patch. */
 const SOURCE_PX_PER_PATCH = 8;
 const CLUSTERS = 14;
+/** Colour bins per channel for the rare-colour measure. */
+const BINS = 16;
+/** Pixels in the least common colours making up this share of a cluster are "rare". */
+const RARE_MASS = 0.02;
 const OCR_TILE = 960;
 const OCR_OVERLAP = 96;
 const TEXT_PROB = 0.3;
@@ -131,6 +135,9 @@ interface CellStats {
   edge: Float32Array;
   /** Mean colour of the cell's ink (pixels clearly darker than the cell), 3 floats; -1 = no ink. */
   ink: Float32Array;
+  /** The pixels the stats were taken from, `cs` per cell. */
+  px: Uint8ClampedArray;
+  cs: number;
 }
 
 /** A pixel this much darker than its cell's mean counts as ink. */
@@ -214,7 +221,91 @@ async function cellStats(bitmap: ImageBitmap, width: number, height: number): Pr
     }
   }
   for (let c = 0; c < n; c++) for (let k = 0; k < 3; k++) ink[c * 3 + k] = inkCount[c] ? ink[c * 3 + k] / inkCount[c] : -1;
-  return { text: Float32Array.from(hits, (h) => h / area), color, edge, ink };
+  return { text: Float32Array.from(hits, (h) => h / area), color, edge, ink, px, cs };
+}
+
+/**
+ * How unusual each cell looks within its cluster: the share of its pixels
+ * whose colour is among the cluster's rarest (the colours that together make
+ * up only RARE_MASS of the cluster's pixels). Stray letters, dotted lines and
+ * symbols are rare colours in otherwise plain terrain, whatever the palette.
+ */
+function rareColours(
+  px: Uint8ClampedArray,
+  cs: number,
+  width: number,
+  height: number,
+  clusters: Uint8Array,
+  k: number,
+): Float32Array {
+  const W = width * cs;
+  const H = height * cs;
+  const bin = (i: number) => ((px[i] >> 4) << 8) | ((px[i + 1] >> 4) << 4) | (px[i + 2] >> 4);
+  const nb = BINS * BINS * BINS;
+  // Cluster k is the whole map: a colour rare on the whole map is rare in
+  // every cluster too (a cluster can consist mostly of lines and dots).
+  const hist = new Uint32Array((k + 1) * nb);
+  const total = new Uint32Array(k + 1);
+  for (let y = 0; y < H; y++) {
+    const row = Math.floor(y / cs) * width;
+    for (let x = 0; x < W; x++) {
+      const c = clusters[row + Math.floor(x / cs)];
+      const b = bin((y * W + x) * 4);
+      hist[c * nb + b]++;
+      hist[k * nb + b]++;
+      total[c]++;
+      total[k]++;
+    }
+  }
+  // Per cluster: the count below which a bin is rare.
+  const rare = new Uint8Array((k + 1) * nb);
+  for (let c = 0; c <= k; c++) {
+    const counts = Array.from(hist.subarray(c * nb, (c + 1) * nb)).filter((v) => v > 0);
+    counts.sort((a, b) => a - b);
+    let mass = 0;
+    let limit = 0;
+    for (const v of counts) {
+      if (mass + v > total[c] * RARE_MASS) break;
+      mass += v;
+      limit = v;
+    }
+    for (let b = 0; b < nb; b++) {
+      const v = hist[c * nb + b];
+      if (v > 0 && v <= limit) rare[c * nb + b] = 1;
+    }
+  }
+  // Rare pixels per cell, judged by the cell's own cluster...
+  const hits = new Uint8Array(W * H);
+  for (let y = 0; y < H; y++) {
+    const row = Math.floor(y / cs) * width;
+    for (let x = 0; x < W; x++) {
+      const b = bin((y * W + x) * 4);
+      hits[y * W + x] = rare[clusters[row + Math.floor(x / cs)] * nb + b] | rare[k * nb + b];
+    }
+  }
+  // ...counted over the block the renderer copies for a cell: the cell plus
+  // half a cell around it, so a dot on a cell border counts for both cells.
+  const sat = new Uint32Array((W + 1) * (H + 1));
+  for (let y = 0; y < H; y++) {
+    let line = 0;
+    for (let x = 0; x < W; x++) {
+      line += hits[y * W + x];
+      sat[(y + 1) * (W + 1) + x + 1] = sat[y * (W + 1) + x + 1] + line;
+    }
+  }
+  const m = Math.floor(cs / 2);
+  const out = new Float32Array(width * height);
+  for (let cy = 0; cy < height; cy++) {
+    for (let cx = 0; cx < width; cx++) {
+      const x0 = Math.max(0, cx * cs - m);
+      const y0 = Math.max(0, cy * cs - m);
+      const x1 = Math.min(W, (cx + 1) * cs + m);
+      const y1 = Math.min(H, (cy + 1) * cs + m);
+      const sum = sat[y1 * (W + 1) + x1] - sat[y0 * (W + 1) + x1] - sat[y1 * (W + 1) + x0] + sat[y0 * (W + 1) + x0];
+      out[cx + cy * width] = sum / ((x1 - x0) * (y1 - y0));
+    }
+  }
+  return out;
 }
 
 async function analyse(bitmap: ImageBitmap, width: number, height: number) {
@@ -223,7 +314,7 @@ async function analyse(bitmap: ImageBitmap, width: number, height: number) {
   const ph = Math.max(16, Math.round((height / width) * pw));
   features = await dinoFeatures(bitmap, pw, ph);
   patches = pw * ph;
-  const { text, color, edge, ink } = await cellStats(bitmap, width, height);
+  const { text, color, edge, ink, px: statPx, cs } = await cellStats(bitmap, width, height);
   bitmap.close();
   post({ type: "progress", stage: "Grouping", done: 0, total: 1 });
   const patchClusters = kmeans(features, patches, DIM, CLUSTERS, 1);
@@ -235,6 +326,7 @@ async function analyse(bitmap: ImageBitmap, width: number, height: number) {
       clusters[x + y * width] = patchClusters[px + py * pw];
     }
   }
+  const unusual = rareColours(statPx, cs, width, height, clusters, CLUSTERS);
   post(
     {
       type: "result",
@@ -248,9 +340,10 @@ async function analyse(bitmap: ImageBitmap, width: number, height: number) {
       color,
       edge,
       ink,
+      unusual,
       ms: performance.now() - t0,
     },
-    [clusters.buffer, text.buffer, color.buffer, edge.buffer, ink.buffer],
+    [clusters.buffer, text.buffer, color.buffer, edge.buffer, ink.buffer, unusual.buffer],
   );
 }
 

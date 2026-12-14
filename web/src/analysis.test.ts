@@ -18,7 +18,7 @@ describe("compose", () => {
   it("excludes lettering and lines and gives them the nearest terrain", () => {
     // 4x1: sea, lettering, lines, grass
     const labels = Uint8Array.from([DEEP_WATER, LETTERING, LINES, GRASS]);
-    const { classes, excluded } = compose(4, 1, labels, new Float32Array(4), none(4), 0);
+    const { classes, excluded } = compose(4, 1, labels, new Float32Array(4), none(4), { textDilate: 0 });
     expect(Array.from(excluded)).toEqual([0, Excluded.Lettering, Excluded.Lettering, 0]);
     expect(Array.from(classes)).toEqual([DEEP_WATER, DEEP_WATER, GRASS, GRASS]);
   });
@@ -26,16 +26,33 @@ describe("compose", () => {
   it("trusts the text detector less on drawn terrain", () => {
     const labels = Uint8Array.from([GRASS, MOUNTAIN, MOUNTAIN]);
     const text = Float32Array.from([0.1, 0.1, 0.5]);
-    const { excluded } = compose(3, 1, labels, text, none(3), 0);
+    const { excluded } = compose(3, 1, labels, text, none(3), { textDilate: 0 });
     expect(Array.from(excluded)).toEqual([Excluded.Lettering, Excluded.NoMirror, Excluded.Lettering]);
   });
 
   it("lets strokes override the analysis", () => {
     const labels = Uint8Array.from([LETTERING, GRASS, GRASS]);
     const strokes = Uint8Array.from([USABLE, LINES, MOUNTAIN]);
-    const { classes, excluded } = compose(3, 1, labels, new Float32Array(3), strokes, 0);
+    const { classes, excluded } = compose(3, 1, labels, new Float32Array(3), strokes, { textDilate: 0 });
     expect(Array.from(excluded)).toEqual([Excluded.NoMirror, Excluded.Lettering, Excluded.NoMirror]);
     expect(classes[2]).toBe(MOUNTAIN);
+  });
+});
+
+describe("compose with unusual cells", () => {
+  it("skips the most unusual share of each class but keeps its terrain", () => {
+    const n = 100;
+    const labels = Uint8Array.from({ length: n }, (_, i) => (i < 50 ? DEEP_WATER : GRASS));
+    const unusual = Float32Array.from({ length: n }, (_, i) => (i % 50) / 50);
+    const { classes, excluded } = compose(10, 10, labels, new Float32Array(n), none(n), {
+      textDilate: 0,
+      unusual,
+      skipUnusual: 0.1,
+    });
+    const skipped = (lo: number) => Array.from(excluded.slice(lo, lo + 50)).filter((e) => e === Excluded.Lettering).length;
+    expect(skipped(0)).toBe(4);
+    expect(skipped(50)).toBe(4);
+    expect(classes[49]).toBe(DEEP_WATER);
   });
 });
 
@@ -131,6 +148,7 @@ describe("trainingSet", () => {
       color: new Float32Array(6),
       edge: new Float32Array(2),
       ink: new Float32Array(6),
+      unusual: new Float32Array(2),
       learned: null,
     };
     expect(trainingSet(a, [GRASS, GRASS], none(2))).toBeNull();

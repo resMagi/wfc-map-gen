@@ -110,6 +110,8 @@ export type AnalyseFromWorker =
       edge: Float32Array;
       /** Mean ink colour per template cell (rgb 0..1, -1 = no ink). */
       ink: Float32Array;
+      /** How unusual each cell looks (feature distance to the nearest common pattern). */
+      unusual: Float32Array;
       ms: number;
     }
   | { type: "learned"; pred: Uint8Array; ms: number }

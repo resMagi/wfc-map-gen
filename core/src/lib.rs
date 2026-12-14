@@ -312,6 +312,12 @@ pub fn kmeans(data: &[f32], n: usize, d: usize, k: usize, seed: u32) -> Vec<u32>
     ml::kmeans(data, n, d, k, 40, seed as u64)
 }
 
+/// How unusual each feature row is (distance to the nearest of `k` fine clusters).
+#[wasm_bindgen]
+pub fn atypicality(data: &[f32], n: usize, d: usize, k: usize, seed: u32) -> Vec<f32> {
+    ml::atypicality(data, n, d, k, seed as u64)
+}
+
 /// Train a linear classifier on the rows with `labels >= 0` (weighted) and
 /// predict a class for every row.
 #[wasm_bindgen]

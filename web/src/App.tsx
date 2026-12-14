@@ -772,6 +772,7 @@ export default function App() {
               onMapping={ai.setMapping}
               onLearn={ai.learn}
               onForget={ai.forget}
+              onSkipUnusual={ai.setSkipUnusual}
             />
           ) : (
           <>

@@ -177,6 +177,33 @@ pub fn train_and_predict(
         .collect()
 }
 
+/// How unusual each row is: cosine distance to the nearest of `k` fine
+/// k-means centroids. Rare patterns (stray letters, symbols, line crossings)
+/// lie far from every centroid; common terrain lies close to one.
+pub fn atypicality(data: &[f32], n: usize, d: usize, k: usize, seed: u64) -> Vec<f32> {
+    if n == 0 {
+        return Vec::new();
+    }
+    let labels = kmeans(data, n, d, k, 20, seed);
+    let x = normalized(data, n, d);
+    let k = labels.iter().map(|&l| l as usize + 1).max().unwrap_or(1);
+    let mut centroids = vec![0f32; k * d];
+    for (i, &l) in labels.iter().enumerate() {
+        centroids[l as usize * d..(l as usize + 1) * d]
+            .iter_mut()
+            .zip(&x[i * d..(i + 1) * d])
+            .for_each(|(c, v)| *c += v);
+    }
+    let centroids = normalized(&centroids, k, d);
+    (0..n)
+        .map(|i| {
+            let r = &x[i * d..(i + 1) * d];
+            let best = (0..k).map(|c| dot(r, &centroids[c * d..(c + 1) * d])).fold(f32::MIN, f32::max);
+            (1.0 - best).max(0.0)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +245,20 @@ mod tests {
         let pred = train_and_predict(&data, 600, 16, &labels, &vec![1.0; 600], 3, 2);
         let correct = (0..600).filter(|&i| pred[i] as i32 == truth[i]).count();
         assert!(correct >= 580, "{correct}/600 correct");
+    }
+
+    #[test]
+    fn outliers_are_atypical() {
+        // Two tight blobs plus one point between them.
+        let mut rng = Rng::new(3);
+        let mut data = Vec::new();
+        for i in 0..200 {
+            let base = if i % 2 == 0 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            data.extend(base.iter().map(|v| v + rng.f64() as f32 * 0.05));
+        }
+        data.extend([0.3, 0.3, 1.0]);
+        let a = atypicality(&data, 201, 3, 2, 1);
+        let max_blob = a[..200].iter().cloned().fold(0.0, f32::max);
+        assert!(a[200] > max_blob * 3.0, "outlier {} vs blob max {}", a[200], max_blob);
     }
 }

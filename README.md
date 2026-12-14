@@ -30,7 +30,8 @@ Started as a TypeScript learning project; now a Rust/WebAssembly core with a Rea
   suggestions don't depend on a colour scheme: text from the detector, water as the clearly bluer part of the map
   (groups that are half water are the coastline), drawings by their amount of ink relative to the plain land, forest
   by green ink (a group mixing trees and mountains is split), lakes as small enclosed water. Hover a group for the
-  reason. Paint a
+  reason. The most unusual cells of every terrain (many pixels in colours that are rare in their group or
+  on the whole map: stray letters, dotted lines, symbols) are not copied either; *Skip unusual* sets the share. Paint a
   few strokes where it is wrong and *Learn from my strokes* trains a small classifier on the image features and relabels
   the whole map. Lettering and lines are never copied; their terrain is taken from the surroundings. Nothing is
   uploaded: the models run in a Web Worker with onnxruntime-web; the image model (25 MB) is downloaded once from

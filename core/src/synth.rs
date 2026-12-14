@@ -101,7 +101,7 @@ impl Index {
                         continue;
                     }
                     let c = Cand { x, y, fx, fy };
-                    if !block_in_bounds(t, c, 1) {
+                    if !block_in_bounds(t, c, 1) || !block_usable(t, c) {
                         continue;
                     }
                     for k in keys(t.classes, t.width, t.height, x, y, fx, fy) {
@@ -112,6 +112,23 @@ impl Index {
         }
         Index { buckets }
     }
+}
+
+/// Whether a candidate's block (its cell and the overlap into the next cells
+/// in output space) only contains usable template cells.
+fn block_usable(t: &Template, c: Cand) -> bool {
+    let ex = |c: Cand| -> u8 {
+        if c.x < 0 || c.y < 0 || c.x as usize >= t.width || c.y as usize >= t.height {
+            return 1;
+        }
+        t.excluded.get(c.x as usize + c.y as usize * t.width).copied().unwrap_or(0)
+    };
+    let own = ex(c);
+    own != 1
+        && (!(c.fx || c.fy) || own != 2)
+        && ex(step(c, 1, 0)) != 1
+        && ex(step(c, 0, 1)) != 1
+        && ex(step(c, 1, 1)) != 1
 }
 
 /// A block covers its cell plus `overlap` pixels towards +x/+y in output
@@ -171,9 +188,8 @@ pub fn synthesize(t: &Template, classes: &[u8], w: usize, h: usize, hints: Optio
             && c.y >= 0
             && (c.x as usize) < tw
             && (c.y as usize) < t.height
-            && t.excluded.get(c.x as usize + c.y as usize * tw).copied().unwrap_or(0) != 1
-            && (!(c.fx || c.fy) || t.excluded.get(c.x as usize + c.y as usize * tw).copied().unwrap_or(0) != 2)
             && block_in_bounds(t, c, 1)
+            && block_usable(t, c)
     };
 
     for y in 0..h {

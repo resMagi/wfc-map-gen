@@ -34,6 +34,8 @@ export interface Analysis {
   edge: Float32Array;
   /** Mean ink colour per cell (rgb 0..1, -1 = no ink). */
   ink: Float32Array;
+  /** How unusual each cell looks (feature distance to the nearest common pattern). */
+  unusual: Float32Array;
   /** Label per cell predicted from strokes, if trained. */
   learned: Uint8Array | null;
 }
@@ -378,8 +380,9 @@ export function compose(
   labels: Uint8Array,
   text: Float32Array,
   strokes: Uint8Array,
-  textDilate = 1,
+  options: ComposeOptions = {},
 ): { classes: Uint8Array; excluded: Uint8Array } {
+  const { textDilate = 1, unusual, skipUnusual = 0 } = options;
   const n = width * height;
   const label = labels.slice();
   // Text detector on top of the clusters.
@@ -438,7 +441,33 @@ export function compose(
     if (y < height - 1) visit(i + width);
   }
   if (queue.length === 0) classes.fill(GRASS);
+
+  // The most unusual cells of every class are not copied either: stray
+  // letters, symbols, line crossings, misclassified bits. Their class stays.
+  if (unusual && skipUnusual > 0) {
+    for (let c = 0; c < NUM_CLASSES; c++) {
+      const values: number[] = [];
+      for (let i = 0; i < n; i++) if (classes[i] === c && excluded[i] !== Excluded.Lettering && !forced[i]) values.push(unusual[i]);
+      if (values.length < 20) continue;
+      values.sort((x, y) => x - y);
+      const limit = values[Math.floor(values.length * (1 - skipUnusual))];
+      for (let i = 0; i < n; i++) {
+        if (classes[i] === c && excluded[i] !== Excluded.Lettering && !forced[i] && unusual[i] > limit) {
+          excluded[i] = Excluded.Lettering;
+        }
+      }
+    }
+  }
   return { classes, excluded };
+}
+
+export interface ComposeOptions {
+  /** Grow detected text by this many cells. */
+  textDilate?: number;
+  /** How unusual each cell looks. */
+  unusual?: Float32Array;
+  /** Share of the most unusual cells per class that is not copied (0..1). */
+  skipUnusual?: number;
 }
 
 /** Square dilation of a 0/1 mask. */

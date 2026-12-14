@@ -20,6 +20,8 @@ export interface AiState {
   mapping: number[];
   /** Why each cluster got its suggested label. */
   reasons: string[];
+  /** Share of the most unusual cells per class that is not copied. */
+  skipUnusual: number;
   /** Whether a classifier trained on strokes decides the labels. */
   learned: boolean;
   progress: { stage: string; done: number; total: number } | null;
@@ -44,6 +46,7 @@ interface Props {
   onMapping: (cluster: number, label: number) => void;
   onLearn: () => void;
   onForget: () => void;
+  onSkipUnusual: (skip: number) => void;
 }
 
 /**
@@ -236,6 +239,22 @@ export default function TemplateEditor(props: Props) {
               Learn from my strokes{painted > 0 ? ` (${painted} cells)` : ""}
             </button>
             {ai.learned && <button onClick={props.onForget}>Back to groups</button>}
+            <label
+              className="slider inline"
+              title="The most unusual-looking cells of every terrain are never copied: stray letters, symbols, line crossings, misclassified bits"
+            >
+              <span>
+                Skip unusual <b>{Math.round(ai.skipUnusual * 100)}%</b>
+              </span>
+              <input
+                type="range"
+                min={0}
+                max={0.4}
+                step={0.02}
+                value={ai.skipUnusual}
+                onChange={(e) => props.onSkipUnusual(Number(e.target.value))}
+              />
+            </label>
           </>
         ) : (
           <span className="muted">
