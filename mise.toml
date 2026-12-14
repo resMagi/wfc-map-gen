@@ -1,0 +1,45 @@
+# Dev tools for `mise install`. The Rust toolchain (version, wasm target,
+# components) is defined in rust-toolchain.toml; mise installs it via rustup.
+
+[tools]
+rust = "1.97.0"
+node = "22"
+# not in the mise registry: installed from crates.io (uses cargo-binstall if present)
+"cargo:wasm-pack" = "0.15.1"
+
+[tasks.install]
+description = "Install the web app's npm dependencies"
+dir = "web"
+run = "npm ci"
+
+[tasks.wasm]
+description = "Build the Rust core to WebAssembly (web/src/wasm/pkg)"
+dir = "web"
+run = "npm run wasm"
+
+[tasks.dev]
+description = "Build the WASM core and start the Vite dev server"
+dir = "web"
+depends = ["install"]
+run = "npm run dev"
+
+[tasks.build]
+description = "Production build into web/dist"
+dir = "web"
+depends = ["install"]
+run = "npm run build"
+
+[tasks.test]
+description = "Rust and front-end tests"
+run = [
+  "cargo test --release --manifest-path core/Cargo.toml",
+  "npm --prefix web test",
+]
+
+[tasks.lint]
+description = "rustfmt check, clippy and TypeScript type check"
+run = [
+  "cargo fmt --manifest-path core/Cargo.toml --check",
+  "cargo clippy --release --manifest-path core/Cargo.toml",
+  "npm --prefix web run typecheck",
+]

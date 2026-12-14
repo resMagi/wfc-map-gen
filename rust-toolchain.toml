@@ -1,0 +1,7 @@
+# Single source of truth for the Rust toolchain: read by rustup, mise and the
+# Nix dev shell (flake.nix).
+[toolchain]
+channel = "1.97.0"
+targets = ["wasm32-unknown-unknown"]
+components = ["rustfmt", "clippy"]
+profile = "minimal"

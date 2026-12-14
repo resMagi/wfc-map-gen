@@ -64,13 +64,24 @@ result. No template images are shipped with the repository: use a map you have t
 
 ## Development
 
-Requirements: Rust (with the `wasm32-unknown-unknown` target), [`wasm-pack`](https://rustwasm.github.io/wasm-pack/),
-Node.js 20+.
+Requirements: Rust 1.97 with the `wasm32-unknown-unknown` target (pinned in `rust-toolchain.toml`),
+[`wasm-pack`](https://github.com/drager/wasm-pack), Node.js 22. Pick one way to get them:
 
 ```bash
-rustup target add wasm32-unknown-unknown
-cargo install wasm-pack
+# Nix (flakes): Rust from rust-toolchain.toml, wasm-pack, Node.js
+nix develop
 
+# mise: installs Rust (via rustup), Node.js and wasm-pack
+mise install
+
+# or by hand
+rustup show          # installs the toolchain and target from rust-toolchain.toml
+cargo install wasm-pack
+```
+
+Then:
+
+```bash
 cd web
 npm install
 npm run dev        # builds the WASM package, then starts Vite
@@ -81,6 +92,8 @@ cd ../core
 cargo test --release                       # solver tests
 cargo test --release -- --ignored --nocapture   # benchmark
 ```
+
+With mise the same steps are tasks: `mise run dev`, `mise run build`, `mise run test`, `mise run lint`.
 
 ## Roadmap
 
