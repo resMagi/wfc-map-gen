@@ -65,7 +65,7 @@ result. No template images are shipped with the repository: use a map you have t
 ## Development
 
 Requirements: Rust 1.97 with the `wasm32-unknown-unknown` target (pinned in `rust-toolchain.toml`),
-[`wasm-pack`](https://github.com/drager/wasm-pack), Node.js 22. Pick one way to get them:
+[`wasm-pack`](https://github.com/rustwasm/wasm-pack), Node.js 22. Pick one way to get them:
 
 ```bash
 # Nix (flakes): Rust from rust-toolchain.toml, wasm-pack, Node.js
