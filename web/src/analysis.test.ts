@@ -161,65 +161,68 @@ describe("trainingSet", () => {
 });
 
 describe("smoothAreas", () => {
-  // 0 = grass, 1 = forest symbol
-  const grid = (rows: string[]) => Uint8Array.from(rows.join(""), (ch) => (ch === "f" ? FOREST : ch === "~" ? DEEP_WATER : GRASS));
+  const W = 20;
+  const H = 14;
+  const plainColor = [0.9, 0.85, 0.6];
 
-  it("fills the paper between nearby trees and drops stray specks", () => {
-    const rows = [
-      "f.f.f.....",
-      ".f.f......",
-      "f.f.f....f",
-      "..........",
-    ];
-    const w = 10;
-    const h = 4;
-    const classes = grid(rows);
-    const excluded = new Uint8Array(w * h);
-    smoothAreas(classes, excluded, w, h, 1, new Uint8Array(w * h));
-    // the gap inside the forest is forest now, and must not be mirrored
-    expect(classes[1]).toBe(FOREST);
-    expect(excluded[1]).toBe(Excluded.NoMirror);
-    expect(classes[2 * w + 1]).toBe(FOREST);
-    // the lone tree is gone and never copied
-    expect(classes[2 * w + 9]).toBe(GRASS);
-    expect(excluded[2 * w + 9]).toBe(Excluded.Lettering);
-    // plain land far away stays
-    expect(classes[3 * w + 7]).toBe(GRASS);
+  function setup() {
+    const classes = new Uint8Array(W * H).fill(GRASS);
+    const drawn = new Uint8Array(W * H);
+    const color = new Float32Array(W * H * 3);
+    for (let i = 0; i < W * H; i++) color.set(plainColor, i * 3);
+    // a forest of scattered trees in x 3..10, y 3..9, with an empty 2x2 hole in the middle
+    for (let y = 3; y <= 9; y++)
+      for (let x = 3; x <= 10; x++) {
+        if ((x + y) % 2 === 0 && !(x >= 6 && x <= 7 && y >= 5 && y <= 6)) {
+          classes[x + y * W] = FOREST;
+          drawn[x + y * W] = 1;
+        }
+      }
+    return { classes, drawn, color, excluded: new Uint8Array(W * H) };
+  }
+
+  it("makes the whole forest one area, holes and lettering included", () => {
+    const { classes, drawn, color, excluded } = setup();
+    // a name inside the forest
+    excluded[7 + 7 * W] = Excluded.Lettering;
+    smoothAreas(classes, excluded, W, H, 2, new Uint8Array(W * H), drawn, color);
+    expect(classes[4 + 4 * W]).toBe(FOREST); // paper between trees
+    expect(excluded[4 + 4 * W]).toBe(Excluded.NoMirror);
+    expect(classes[6 + 5 * W]).toBe(FOREST); // the hole
+    expect(classes[7 + 7 * W]).toBe(FOREST); // lettering: forest, still never copied
+    expect(excluded[7 + 7 * W]).toBe(Excluded.Lettering);
+    expect(classes[17 + 2 * W]).toBe(GRASS); // far away
   });
 
-  it("never claims water and keeps painted cells", () => {
-    const rows = ["f~f", "~~~", "f~f"];
-    const classes = grid(rows);
-    const keep = new Uint8Array(9);
-    keep[0] = 1;
-    smoothAreas(classes, new Uint8Array(9), 3, 3, 1, keep);
-    expect(classes[1]).toBe(DEEP_WATER);
-    expect(classes[4]).toBe(DEEP_WATER);
-    expect(classes[0]).toBe(FOREST); // single speck, but painted
+  it("grows over the shading around an area but not over plain land", () => {
+    const { classes, drawn, color, excluded } = setup();
+    // greenish shading right of the forest
+    for (let y = 3; y <= 9; y++) for (const x of [11, 12, 13]) color.set([0.6, 0.75, 0.5], (x + y * W) * 3);
+    smoothAreas(classes, excluded, W, H, 2, new Uint8Array(W * H), drawn, color);
+    expect(classes[13 + 6 * W]).toBe(FOREST);
+    expect(classes[15 + 6 * W]).toBe(GRASS);
   });
 
-  it("drops lines and group cells without a drawing of their own", () => {
-    const w = 12;
-    const h = 7;
-    const classes = new Uint8Array(w * h).fill(GRASS);
-    const drawn = new Uint8Array(w * h);
-    // a river-like line of drawn "mountain" cells in row 1
-    for (let x = 0; x < w; x++) {
-      classes[x + w] = MOUNTAIN;
-      drawn[x + w] = 1;
+  it("drops lines and stray symbols, never claims water, keeps painted cells", () => {
+    const classes = new Uint8Array(W * H).fill(GRASS);
+    const drawn = new Uint8Array(W * H);
+    for (let x = 0; x < W; x++) {
+      classes[x + 2 * W] = MOUNTAIN; // a river-like line
+      drawn[x + 2 * W] = 1;
     }
-    // a 4x3 range in rows 3..5, plus undrawn cells of the same group around it
-    for (let y = 3; y <= 5; y++) for (let x = 2; x <= 5; x++) {
-      classes[x + y * w] = MOUNTAIN;
-      drawn[x + y * w] = 1;
-    }
-    for (let x = 7; x <= 11; x++) classes[x + 4 * w] = MOUNTAIN;
-    const excluded = new Uint8Array(w * h);
-    smoothAreas(classes, excluded, w, h, 1, new Uint8Array(w * h), drawn);
-    expect(classes[10 + w]).toBe(GRASS);
-    expect(excluded[10 + w]).toBe(Excluded.Lettering);
-    expect(classes[3 + 4 * w]).toBe(MOUNTAIN);
-    expect(classes[10 + 4 * w]).toBe(GRASS);
-    expect(excluded[10 + 4 * w]).toBe(Excluded.Usable);
+    classes[15 + 10 * W] = MOUNTAIN; // a lone peak
+    drawn[15 + 10 * W] = 1;
+    classes[3 + 10 * W] = MOUNTAIN; // a lone peak the user painted
+    drawn[3 + 10 * W] = 1;
+    const keep = new Uint8Array(W * H);
+    keep[3 + 10 * W] = 1;
+    classes[5 + 2 * W] = DEEP_WATER;
+    const excluded = new Uint8Array(W * H);
+    smoothAreas(classes, excluded, W, H, 2, keep, drawn);
+    expect(classes[10 + 2 * W]).toBe(GRASS);
+    expect(excluded[10 + 2 * W]).toBe(Excluded.Lettering);
+    expect(classes[15 + 10 * W]).toBe(GRASS);
+    expect(classes[3 + 10 * W]).toBe(MOUNTAIN);
+    expect(classes[5 + 2 * W]).toBe(DEEP_WATER);
   });
 });

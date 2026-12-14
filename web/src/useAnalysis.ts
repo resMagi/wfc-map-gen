@@ -22,8 +22,8 @@ interface Grids {
 
 /** Share of the most unusual cells per class that is not copied. */
 const DEFAULT_SKIP = 0.1;
-/** Gaps (cells) closed inside forests and mountain ranges. */
-const DEFAULT_SMOOTH = 2;
+/** Radius (cells) for finding forests and mountain ranges as areas. */
+const DEFAULT_SMOOTH = 3;
 
 const IDLE: AiState = { analysis: null, mapping: [], reasons: [], skipUnusual: DEFAULT_SKIP, smoothAreas: DEFAULT_SMOOTH, learned: false, progress: null, error: null };
 
@@ -53,6 +53,7 @@ export function useAnalysis(apply: (grids: { classes: Uint8Array; excluded: Uint
         skipUnusual: skipRef.current,
         smoothAreas: smoothRef.current,
         drawn: drawnCells(a),
+        color: a.color,
       }),
       commit,
     );

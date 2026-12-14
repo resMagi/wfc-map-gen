@@ -34,10 +34,11 @@ Started as a TypeScript learning project; now a Rust/WebAssembly core with a Rea
   reason. The most unusual cells of every terrain (many pixels in colours that are rare in their group or
   on the whole map: stray letters, dotted lines, symbols) are not copied either; *Skip unusual* sets the share. Paint a
   few strokes where it is wrong and *Learn from my strokes* trains a small classifier on the image features and relabels
-  the whole map. Lettering and lines are never copied; their terrain is taken from the surroundings. *Smooth areas*
-  treats forests, hills and mountains as areas rather than single symbols: only cells with ink of their own count, the
-  paper between nearby trees or peaks joins the area (morphological closing), thin lines such as rivers and roads drop
-  out (opening), and stray specks are not copied. The result is used for generating right away; later edits are
+  the whole map. Lettering and lines are never copied; their terrain is taken from the surroundings. *Areas* finds
+  forests, hills and mountain ranges as areas rather than single symbols: where cells with ink of their own are dense,
+  everything up to the outer edge belongs to the area (paper between trees, small enclosed holes, lettering), and the
+  area grows over the surrounding shading as long as its colour still differs from plain land, so edges stay soft.
+  Thin lines (rivers, roads, borders) and stray symbols stay below the density and are not copied. The result is used for generating right away; later edits are
   applied when you go back to the map or press Generate. Nothing is
   uploaded: the models run in a Web Worker with onnxruntime-web; the image model (25 MB) is downloaded once from
   Hugging Face and cached.
