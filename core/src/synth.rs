@@ -205,8 +205,9 @@ pub fn synthesize(t: &Template, classes: &[u8], w: usize, h: usize, hints: Optio
                 valid(c) && keys(t.classes, t.width, t.height, c.x, c.y, c.fx, c.fy)[level] == target[level]
             };
 
-            // (candidate, cost multiplier)
-            let mut cands: Vec<(Cand, f64)> = Vec::with_capacity(p.samples + 3);
+            // (candidate, cost multiplier, priority: 2 = solver's source,
+            // 1 = continues a neighbour's source, 0 = random)
+            let mut cands: Vec<(Cand, f64, u8)> = Vec::with_capacity(p.samples + 3);
             if let Some(hs) = hints {
                 let hpos = hs[cell];
                 if hpos >= 0 {
@@ -217,7 +218,7 @@ pub fn synthesize(t: &Template, classes: &[u8], w: usize, h: usize, hints: Optio
                         fy: false,
                     };
                     if matches(c) {
-                        cands.push((c, 0.6));
+                        cands.push((c, 0.6, 2));
                     }
                 }
             }
@@ -225,7 +226,7 @@ pub fn synthesize(t: &Template, classes: &[u8], w: usize, h: usize, hints: Optio
                 if let Some(prev) = chosen[cell - 1] {
                     let c = step(prev, 1, 0);
                     if matches(c) {
-                        cands.push((c, 0.5));
+                        cands.push((c, 0.5, 1));
                     }
                 }
             }
@@ -233,23 +234,23 @@ pub fn synthesize(t: &Template, classes: &[u8], w: usize, h: usize, hints: Optio
                 if let Some(prev) = chosen[cell - w] {
                     let c = step(prev, 0, 1);
                     if matches(c) {
-                        cands.push((c, 0.5));
+                        cands.push((c, 0.5, 1));
                     }
                 }
             }
             if bucket.len() <= p.samples {
-                cands.extend(bucket.iter().map(|&c| (c, 1.0)));
+                cands.extend(bucket.iter().map(|&c| (c, 1.0, 0)));
             } else {
                 for _ in 0..p.samples {
-                    cands.push((bucket[rng.below(bucket.len())], 1.0));
+                    cands.push((bucket[rng.below(bucket.len())], 1.0, 0));
                 }
             }
 
             let (ox, oy) = (x * s, y * s);
             let has_left = x > 0;
             let has_top = y > 0;
-            let mut scored: Vec<(f64, Cand)> = Vec::with_capacity(cands.len());
-            for &(c, mult) in &cands {
+            let mut scored: Vec<(f64, Cand, u8)> = Vec::with_capacity(cands.len());
+            for &(c, mult, prio) in &cands {
                 let mut cost = 0u64;
                 let mut n = 0u64;
                 // overlap with the block on the left: columns [0, o) of this block
@@ -275,12 +276,26 @@ pub fn synthesize(t: &Template, classes: &[u8], w: usize, h: usize, hints: Optio
                 } else {
                     cost as f64 / n as f64 * mult
                 };
-                scored.push((cost, c));
+                scored.push((cost, c, prio));
             }
             let best = scored.iter().map(|s| s.0).fold(f64::MAX, f64::min);
+            // Among the candidates that fit about as well as the best, drawings
+            // keep continuing a source: with thin overlaps, plain paper or a smooth
+            // wash fits "well enough" everywhere and would otherwise win half
+            // the draws, breaking forests and ranges into stripes of scraps.
+            // Only for drawings: on washes (water, plains) long copied runs
+            // show as bands of slightly different tone.
+            let drawing = p.flip_safe & (1 << classes[cell]) == 0;
+            let tolerance = best * COHERENCE_TOLERANCE + COHERENCE_SLACK;
+            let top = if drawing {
+                scored.iter().filter(|s| s.0 <= tolerance).map(|s| s.2).max().unwrap_or(0)
+            } else {
+                0
+            };
+            let limit = if top > 0 { tolerance } else { best * 1.08 + 1e-9 };
             let near: Vec<Cand> = scored
                 .iter()
-                .filter(|s| s.0 <= best * 1.08 + 1e-9)
+                .filter(|s| s.0 <= limit && (top == 0 || s.2 == top))
                 .map(|s| s.1)
                 .collect();
             let Some(&c) = near.get(rng.below(near.len().max(1))) else {
@@ -338,6 +353,13 @@ pub fn synthesize(t: &Template, classes: &[u8], w: usize, h: usize, hints: Optio
 }
 
 static EMPTY: Vec<Cand> = Vec::new();
+
+/// A coherent candidate wins if its seam error is at most this factor of
+/// the best one's ...
+const COHERENCE_TOLERANCE: f64 = 2.0;
+/// ... plus this (mean squared RGB difference per overlap pixel, about 6
+/// levels per channel): differences that small are invisible.
+const COHERENCE_SLACK: f64 = 100.0;
 
 /// Dynamic-programming cut through the overlap strip of a `b x b` error map.
 /// Vertical: for each row, the first column that belongs to the new block.
