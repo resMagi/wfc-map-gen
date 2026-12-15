@@ -16,8 +16,9 @@ Started as a TypeScript learning project; now a Rust/WebAssembly core with a Rea
 - **Random maps** from a noise land mask.
 - **Variable-size chunk collapse**: instead of collapsing one cell at a time, the solver copies whole rectangles from the
   template (size up to *max chunk size*, varied by *size noise*, steered away from reused template areas by *copy penalty*).
-  After placement a chunk is just many normal cells, so neighbours still fit exactly. A chunk that doesn't fit is shrunk
-  down to a single cell.
+  After placement a chunk is just many normal cells, so neighbours still fit exactly. A chunk is only placed where the
+  template surroundings of its source also fit what is already generated around it; otherwise it is shrunk, down to a
+  single cell. That way the edges of forests and ranges come from edges in the template instead of rectangle borders.
 - **Backtracking and local resets**: contradictions are undone chronologically; if that stalls, a region around the
   conflict is reset and solved again.
 - **Magic reroll brush**: paint over a finished map to regenerate just that area, keeping everything else.
@@ -57,8 +58,11 @@ Started as a TypeScript learning project; now a Rust/WebAssembly core with a Rea
   go is decided by noise: a ridged field for mountains and hills, which lines them up into ranges, plain patches for
   forests and lakes. A class is only planned where the drawing allows it. Lagging blocks grow existing ranges first
   before planting new ones. The plan can be overlaid on the map.
-- **Mirroring under control**: rotated/mirrored variants of the template *layout* can be learned for more variety (on by
-  default for image templates), but rendered drawings and lettering always keep their orientation.
+- **Shapes from the template**: image templates use 3x3 patterns by default. They remember how the template's coasts,
+  forests and ranges bend; 2x2 patterns only know straight edges and give boxy areas (pattern size 2 is still available
+  and much faster, about 0.1 s instead of 2-3 s per map).
+- **Mirroring under control**: rotated/mirrored variants of the template *layout* can be learned for more variety (off by
+  default), but rendered drawings and lettering always keep their orientation.
 - Deterministic: the same seed and settings give the same map.
 
 ## Architecture

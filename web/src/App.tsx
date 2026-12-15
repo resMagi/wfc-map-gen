@@ -486,9 +486,11 @@ export default function App() {
       const empty = new Uint8Array(0);
       setTpl({ name, file, bitmap: display, width: 0, height: 0, cellPx: 0, classes: empty, excluded: empty });
       setUseImage(true);
-      // Image templates are noisier than the built-in one: smaller patterns
-      // and mirrored variants keep them solvable.
-      setSettings((s) => ({ ...s, patternSize: 2, mirror: true, cellPx: Math.max(s.cellPx, 8) }));
+      // 3x3 patterns remember how the template's edges bend (2x2 ones only
+      // know straight edges, so forests and ranges come out as boxes); the
+      // areas found in the template keep them solvable without mirrored
+      // variants. Smaller chunks leave more of the shape to the patterns.
+      setSettings((s) => ({ ...s, patternSize: 3, mirror: false, chunkMax: 4, cellPx: Math.max(s.cellPx, 8) }));
       send({ type: "loadTemplate", bitmap: forWorker, cellsAcross }, [forWorker]);
     } catch (err) {
       setTplLoading(false);
@@ -504,7 +506,7 @@ export default function App() {
 
   const useNoiseTemplate = () => {
     setUseImage(false);
-    setSettings((s) => ({ ...s, patternSize: 3, mirror: false }));
+    setSettings((s) => ({ ...s, patternSize: 3, mirror: false, chunkMax: 6 }));
     if (tab === "template") setTab("map");
   };
 
@@ -696,7 +698,7 @@ export default function App() {
             )}
             <Slider
               label="Pattern size N"
-              hint="Size of the overlapping patterns learned from the template. Image templates usually need 2"
+              hint="Size of the overlapping patterns learned from the template. 3 keeps the curves of coasts, forests and ranges; 2 is much faster but gives boxy shapes; use 2 if a template cannot be solved"
               value={settings.patternSize}
               min={2}
               max={4}

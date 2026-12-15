@@ -109,7 +109,10 @@ const MULT_MIN: f64 = 0.02;
 const MULT_MAX: f64 = 50.0;
 /// How much worse than the best candidate's ring fit a chunk may be and
 /// still be chosen for its density gain.
-const FIT_TOLERANCE: f64 = 0.5;
+const FIT_TOLERANCE: f64 = 0.1;
+/// Largest share of the ring around a chunk whose source pattern may be
+/// ruled out there (see `ring_misfit`).
+const MAX_RING_MISFIT: f64 = 0.1;
 /// Weight of the density pull in the chunk score (see `find_source`).
 const GAIN_WEIGHT: f64 = 1.5;
 const CHUNK_CANDIDATES: usize = 12;
@@ -1057,9 +1060,14 @@ impl Solver {
         // that fit about as well as the best one, or a strong pull would
         // force in pieces that cause contradictions later.
         let best_fit = found.iter().map(|f| f.0).fold(f64::INFINITY, f64::min);
+        // A chunk whose source surroundings do not match what is already
+        // generated around it is not placed at all (the caller tries a
+        // smaller one): otherwise e.g. a piece of solid mountain lands next
+        // to finished plains and leaves a straight, rectangular edge. Edges
+        // should come from edges in the template.
         found
             .into_iter()
-            .filter(|f| f.0 <= best_fit + FIT_TOLERANCE)
+            .filter(|f| f.0 <= best_fit + FIT_TOLERANCE && f.0 <= MAX_RING_MISFIT)
             .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
             .map(|(_, _, sx, sy)| (rect, sx, sy))
     }
