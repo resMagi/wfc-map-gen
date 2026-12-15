@@ -198,7 +198,9 @@ pub fn atypicality(data: &[f32], n: usize, d: usize, k: usize, seed: u64) -> Vec
     (0..n)
         .map(|i| {
             let r = &x[i * d..(i + 1) * d];
-            let best = (0..k).map(|c| dot(r, &centroids[c * d..(c + 1) * d])).fold(f32::MIN, f32::max);
+            let best = (0..k)
+                .map(|c| dot(r, &centroids[c * d..(c + 1) * d]))
+                .fold(f32::MIN, f32::max);
             (1.0 - best).max(0.0)
         })
         .collect()

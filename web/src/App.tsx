@@ -42,6 +42,8 @@ interface Settings {
   unpaintedIsWater: boolean;
   /** Generate with the drawing's constraints (off: ignore it without clearing it). */
   useDrawing: boolean;
+  /** How strongly the paper tone is evened out between rendered blocks (0..1). */
+  tone: number;
   speed: number;
   seed: number;
   landRatio: number;
@@ -67,6 +69,7 @@ const DEFAULTS: Settings = {
   deepWater: 6,
   unpaintedIsWater: true,
   useDrawing: true,
+  tone: 0.6,
   speed: 0,
   seed: 1,
   landRatio: 0.38,
@@ -249,7 +252,7 @@ export default function App() {
           setElapsed(msg.ms);
           if (msg.state === "done" && imageModeRef.current) {
             setRendering(true);
-            send({ type: "render", id: msg.id, seed: settingsRef.current.seed });
+            send({ type: "render", id: msg.id, seed: settingsRef.current.seed, tone: settingsRef.current.tone });
           }
           break;
         case "plan":
@@ -357,6 +360,17 @@ export default function App() {
   }, [classes, chunks, width, height, settings.cellPx, showPaint, settings.useDrawing, showChunks, showSymbols, runState, tool, showArt, art, showPlan, plan]);
 
   useEffect(draw, [draw, paintVersion, tab]);
+
+  // Render the finished map again when the tone setting changes.
+  const artRef = useRef(art);
+  artRef.current = art;
+  useEffect(() => {
+    if (!artRef.current || runState !== "done" || !imageModeRef.current) return;
+    setRendering(true);
+    send({ type: "render", id: runId.current, seed: settingsRef.current.seed, tone: settings.tone });
+    // only on tone changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [settings.tone]);
 
   // Template preview
   useEffect(() => {
@@ -749,6 +763,17 @@ export default function App() {
                   Classes
                 </button>
               </div>
+            )}
+            {imageMode && (
+              <Slider
+                label="Even out tones"
+                hint="Pulls the paper tone of every rendered block towards its surroundings, so the quilt of template pieces does not show as light and dark tiles. Texture and drawings stay; 0 = off"
+                value={settings.tone}
+                min={0}
+                max={1}
+                step={0.1}
+                onChange={(v) => set("tone", v)}
+              />
             )}
             <label className="check">
               <input type="checkbox" checked={showPaint} onChange={(e) => setShowPaint(e.target.checked)} />

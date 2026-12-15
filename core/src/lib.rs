@@ -21,6 +21,9 @@ use model::Model;
 use solver::{Params, Solver, Status};
 
 /// Patterns and adjacency rules learned from a sample class grid.
+
+/// Radius (cells) over which the paper tone is evened out when rendering.
+const TONE_SIGMA: f64 = 4.0;
 #[wasm_bindgen]
 pub struct WfcModel {
     inner: Rc<Model>,
@@ -266,7 +269,8 @@ impl WfcTemplate {
     }
 
     /// Render a class grid in the template's style. `hints`: template cell
-    /// per output cell (`WfcGenerator::template_sources`) or empty.
+    /// per output cell (`WfcGenerator::template_sources`) or empty. `tone`
+    /// (0..1): how strongly the paper tone is evened out between blocks.
     /// Returns RGBA pixels of `w * cell_px` by `h * cell_px`.
     pub fn render(
         &self,
@@ -276,6 +280,7 @@ impl WfcTemplate {
         hints: &[i32],
         overlap: usize,
         seed: u32,
+        tone: f64,
     ) -> Result<Vec<u8>, JsError> {
         if classes.len() != w * h || (!hints.is_empty() && hints.len() != w * h) {
             return Err(JsError::new("render size mismatch"));
@@ -297,7 +302,8 @@ impl WfcTemplate {
             samples: 48,
             seed: seed as u64,
         };
-        let rgb = synth::synthesize(&t, classes, w, h, (!hints.is_empty()).then_some(hints), &p);
+        let mut rgb = synth::synthesize(&t, classes, w, h, (!hints.is_empty()).then_some(hints), &p);
+        synth::balance_tone(&mut rgb, classes, w, h, self.cell_px, tone, TONE_SIGMA);
         let mut out = Vec::with_capacity(rgb.len() / 3 * 4);
         for c in rgb.chunks_exact(3) {
             out.extend_from_slice(&[c[0], c[1], c[2], 255]);

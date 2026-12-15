@@ -174,7 +174,7 @@ function buildModel(config: ModelConfig) {
   });
 }
 
-async function render(id: number, seed: number) {
+async function render(id: number, seed: number, tone: number) {
   if (!generator || !template) return;
   const t0 = performance.now();
   const classes = generator.classes();
@@ -183,7 +183,7 @@ async function render(id: number, seed: number) {
   const w = generatorSize.w;
   const h = generatorSize.h;
   const hints = modelFromTemplate ? generator.template_sources(template.width) : new Int32Array(0);
-  const rgba = template.render(classes, w, h, hints, Math.max(2, Math.round(s / 4)), seed >>> 0);
+  const rgba = template.render(classes, w, h, hints, Math.max(2, Math.round(s / 4)), seed >>> 0, tone);
   const bitmap = await createImageBitmap(new ImageData(new Uint8ClampedArray(rgba.buffer as ArrayBuffer), w * s, h * s));
   post({ type: "art", id, bitmap, ms: performance.now() - t0 }, [bitmap]);
 }
@@ -212,7 +212,7 @@ ctx.onmessage = async (e: MessageEvent<ToWorker>) => {
         startRun(msg.id);
         break;
       case "render":
-        await render(msg.id, msg.seed);
+        await render(msg.id, msg.seed, msg.tone);
         break;
       case "landMask":
         post({ type: "landMask", mask: land_mask(msg.width, msg.height, msg.seed >>> 0, msg.landRatio) });

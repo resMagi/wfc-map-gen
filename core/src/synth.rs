@@ -121,7 +121,10 @@ fn block_usable(t: &Template, c: Cand) -> bool {
         if c.x < 0 || c.y < 0 || c.x as usize >= t.width || c.y as usize >= t.height {
             return 1;
         }
-        t.excluded.get(c.x as usize + c.y as usize * t.width).copied().unwrap_or(0)
+        t.excluded
+            .get(c.x as usize + c.y as usize * t.width)
+            .copied()
+            .unwrap_or(0)
     };
     let own = ex(c);
     own != 1
@@ -288,7 +291,12 @@ pub fn synthesize(t: &Template, classes: &[u8], w: usize, h: usize, hints: Optio
             let drawing = p.flip_safe & (1 << classes[cell]) == 0;
             let tolerance = best * COHERENCE_TOLERANCE + COHERENCE_SLACK;
             let top = if drawing {
-                scored.iter().filter(|s| s.0 <= tolerance).map(|s| s.2).max().unwrap_or(0)
+                scored
+                    .iter()
+                    .filter(|s| s.0 <= tolerance)
+                    .map(|s| s.2)
+                    .max()
+                    .unwrap_or(0)
             } else {
                 0
             };
@@ -352,7 +360,227 @@ pub fn synthesize(t: &Template, classes: &[u8], w: usize, h: usize, hints: Optio
     out
 }
 
+/// Even out the paper tone between neighbouring blocks.
+///
+/// The blocks come from all over the template, and an old map's paper,
+/// wash and vignette vary in tone, so a quilt of them shows as light and
+/// dark tiles. Per output cell, its background tone (mean of its brighter
+/// half of pixels, so ink does not count) is compared with a Gaussian
+/// average (`sigma` cells) over nearby cells of the same class. Every pixel
+/// then moves (times `strength`) from its cell's tone towards that average,
+/// interpolated between cell centres, so seams lose their step while texture
+/// and drawings stay as they are. Per class, so a forest keeps its green
+/// next to yellow plains. Coast cells, where the coastline is drawn, are
+/// left alone, and cells on a class border are no reference (their tone
+/// mixes two classes).
+pub fn balance_tone(rgb: &mut [u8], classes: &[u8], w: usize, h: usize, s: usize, strength: f64, sigma: f64) {
+    if strength <= 0.0 || s == 0 {
+        return;
+    }
+    let pw = w * s;
+    let n = w * h;
+    // 1. Background tone per cell.
+    let mut bg = vec![[0f64; 3]; n];
+    let mut lum: Vec<(f64, usize)> = Vec::with_capacity(s * s);
+    for cy in 0..h {
+        for cx in 0..w {
+            lum.clear();
+            for j in 0..s {
+                for i in 0..s {
+                    let pi = ((cx * s + i) + (cy * s + j) * pw) * 3;
+                    let l = 0.299 * rgb[pi] as f64 + 0.587 * rgb[pi + 1] as f64 + 0.114 * rgb[pi + 2] as f64;
+                    lum.push((l, pi));
+                }
+            }
+            lum.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let bright = &lum[lum.len() / 2..];
+            let mut acc = [0f64; 3];
+            for &(_, pi) in bright {
+                for k in 0..3 {
+                    acc[k] += rgb[pi + k] as f64;
+                }
+            }
+            bg[cx + cy * w] = acc.map(|v| v / bright.len() as f64);
+        }
+    }
+    // 2. Gaussian average per class (separable, normalised by the class mask).
+    let r = (sigma * 2.5).ceil() as i32;
+    let kernel: Vec<f64> = (-r..=r)
+        .map(|d| (-(d * d) as f64 / (2.0 * sigma * sigma)).exp())
+        .collect();
+    let coast = |c: u8| c == crate::terrain::BEACH;
+    // Cells on a class border mix two tones; they are corrected but are no
+    // reference for their neighbours.
+    let mut interior: Vec<bool> = (0..n)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let same = |xx: usize, yy: usize| classes[xx + yy * w] == classes[i];
+            (x == 0 || same(x - 1, y))
+                && (x + 1 == w || same(x + 1, y))
+                && (y == 0 || same(x, y - 1))
+                && (y + 1 == h || same(x, y + 1))
+        })
+        .collect();
+    let mut offset = vec![[0f64; 3]; n];
+    let mut has = vec![false; n];
+    let mut tmp = vec![[0f64; 4]; n];
+    let mut sm = vec![[0f64; 4]; n];
+    for class in 0..crate::terrain::NUM_CLASSES as u8 {
+        if coast(class) || !classes.contains(&class) {
+            continue;
+        }
+        // Two passes: cells far off the first average (e.g. a water block
+        // with a bit of land in it) are no reference in the second.
+        for pass in 0..2 {
+            // horizontal
+            for y in 0..h {
+                for x in 0..w {
+                    let mut a = [0f64; 4];
+                    for (ki, d) in (-r..=r).enumerate() {
+                        let xx = x as i32 + d;
+                        if xx < 0 || xx >= w as i32 {
+                            continue;
+                        }
+                        let j = xx as usize + y * w;
+                        if classes[j] != class || !interior[j] {
+                            continue;
+                        }
+                        let k = kernel[ki];
+                        for c in 0..3 {
+                            a[c] += bg[j][c] * k;
+                        }
+                        a[3] += k;
+                    }
+                    tmp[x + y * w] = a;
+                }
+            }
+            // vertical
+            for y in 0..h {
+                for x in 0..w {
+                    let mut a = [0f64; 4];
+                    for (ki, d) in (-r..=r).enumerate() {
+                        let yy = y as i32 + d;
+                        if yy < 0 || yy >= h as i32 {
+                            continue;
+                        }
+                        let t = tmp[x + yy as usize * w];
+                        for c in 0..4 {
+                            a[c] += t[c] * kernel[ki];
+                        }
+                    }
+                    sm[x + y * w] = a;
+                }
+            }
+            if pass == 0 {
+                for i in 0..n {
+                    if classes[i] == class && interior[i] && sm[i][3] > 0.0 {
+                        let d: f64 = (0..3).map(|c| (sm[i][c] / sm[i][3] - bg[i][c]).abs()).sum::<f64>() / 3.0;
+                        if d > OUTLIER_TONE {
+                            interior[i] = false;
+                        }
+                    }
+                }
+                continue;
+            }
+            for i in 0..n {
+                if classes[i] == class && sm[i][3] > 0.0 {
+                    for c in 0..3 {
+                        offset[i][c] = sm[i][c] / sm[i][3] - bg[i][c];
+                    }
+                    has[i] = true;
+                }
+            }
+        }
+    }
+    // 3. Border cells shift half as much as the interior cells of their class around
+    //    them (their own measurement is mixed); coast cells keep their tone,
+    //    the coastline is drawn there.
+    for i in 0..n {
+        if interior[i] || coast(classes[i]) {
+            continue;
+        }
+        let (x, y) = ((i % w) as i32, (i / w) as i32);
+        let mut a = [0f64; 3];
+        let mut cnt = 0.0;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                let (xx, yy) = (x + dx, y + dy);
+                if xx < 0 || yy < 0 || xx >= w as i32 || yy >= h as i32 {
+                    continue;
+                }
+                let j = xx as usize + yy as usize * w;
+                if has[j] && interior[j] && classes[j] == classes[i] {
+                    for c in 0..3 {
+                        a[c] += offset[j][c];
+                    }
+                    cnt += 1.0;
+                }
+            }
+        }
+        // Half: they often carry shading along the class edge.
+        offset[i] = if cnt > 0.0 { a.map(|v| v / cnt * 0.5) } else { [0.0; 3] };
+    }
+    // 4. Interior pixels move towards the target tone interpolated between
+    //    the centres of interior cells of the same class, so the step at a
+    //    seam goes away; other cells move by their cell's shift. Darker
+    //    pixels (ink, shading) move less: by (brightness / paper)³.
+    let target: Vec<[f64; 3]> = (0..n).map(|i| [0, 1, 2].map(|c| bg[i][c] + offset[i][c])).collect();
+    let bg_lum: Vec<f64> = bg
+        .iter()
+        .map(|b| (0.299 * b[0] + 0.587 * b[1] + 0.114 * b[2]).max(1.0))
+        .collect();
+    let ph = h * s;
+    for py in 0..ph {
+        let fy = ((py as f64 + 0.5) / s as f64 - 0.5).clamp(0.0, (h - 1) as f64);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let ty = fy - y0 as f64;
+        for px in 0..pw {
+            let own = px / s + (py / s) * w;
+            let mut shift = offset[own];
+            if interior[own] {
+                let fx = ((px as f64 + 0.5) / s as f64 - 0.5).clamp(0.0, (w - 1) as f64);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(w - 1);
+                let tx = fx - x0 as f64;
+                let mut acc = [0f64; 3];
+                let mut wsum = 0.0;
+                for (j, wt) in [
+                    (x0 + y0 * w, (1.0 - tx) * (1.0 - ty)),
+                    (x1 + y0 * w, tx * (1.0 - ty)),
+                    (x0 + y1 * w, (1.0 - tx) * ty),
+                    (x1 + y1 * w, tx * ty),
+                ] {
+                    if wt > 0.0 && interior[j] && classes[j] == classes[own] {
+                        for c in 0..3 {
+                            acc[c] += target[j][c] * wt;
+                        }
+                        wsum += wt;
+                    }
+                }
+                if wsum > 0.0 {
+                    shift = [0, 1, 2].map(|c| acc[c] / wsum - bg[own][c]);
+                }
+            }
+            let pi = (px + py * pw) * 3;
+            let lum = 0.299 * rgb[pi] as f64 + 0.587 * rgb[pi + 1] as f64 + 0.114 * rgb[pi + 2] as f64;
+            let ink = (lum / bg_lum[own]).min(1.0).powi(3);
+            for c in 0..3 {
+                let o = (shift[c] * strength * ink).clamp(-MAX_TONE_SHIFT, MAX_TONE_SHIFT);
+                rgb[pi + c] = (rgb[pi + c] as f64 + o).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
 static EMPTY: Vec<Cand> = Vec::new();
+
+/// A cell whose tone is further than this (mean per channel) from its
+/// surroundings is no reference for `balance_tone`.
+const OUTLIER_TONE: f64 = 24.0;
+
+/// Largest tone change per channel (0..255) from `balance_tone`.
+const MAX_TONE_SHIFT: f64 = 32.0;
 
 /// A coherent candidate wins if its seam error is at most this factor of
 /// the best one's ...
@@ -445,6 +673,38 @@ mod tests {
             }
         }
         assert_eq!(wrong, 0);
+    }
+
+    /// Two halves of one class in different tones: the step at the seam
+    /// shrinks. A different class keeps its own tone.
+    #[test]
+    fn balance_tone_softens_steps_within_a_class() {
+        let (w, h, s) = (8, 4, 4);
+        let mut classes = vec![crate::terrain::GRASS; w * h];
+        for y in 0..h {
+            classes[7 + y * w] = crate::terrain::FOREST;
+        }
+        let mut rgb = vec![0u8; w * s * h * s * 3];
+        for py in 0..h * s {
+            for px in 0..w * s {
+                let cx = px / s;
+                let v = if cx == 7 {
+                    60
+                } else if cx < 3 {
+                    200
+                } else {
+                    160
+                };
+                rgb[(px + py * w * s) * 3..][..3].copy_from_slice(&[v, v, v]);
+            }
+        }
+        let at = |rgb: &[u8], px: usize| rgb[(px + 8 * w * s) * 3] as i32;
+        let before = at(&rgb, 3 * s) - at(&rgb, 3 * s - 1);
+        balance_tone(&mut rgb, &classes, w, h, s, 1.0, 2.0);
+        let after = at(&rgb, 3 * s) - at(&rgb, 3 * s - 1);
+        assert!(after.abs() < before.abs() / 3, "step {before} -> {after}");
+        // the forest column stays dark
+        assert!(at(&rgb, 7 * s + 2) < 100);
     }
 
     #[test]

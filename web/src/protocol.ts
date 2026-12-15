@@ -33,7 +33,7 @@ export type ToWorker =
   | { type: "model"; config: ModelConfig }
   | { type: "generate"; id: number; config: GenerateConfig; allowed: Uint32Array }
   | { type: "regenerate"; id: number; mask: Uint8Array; stepsPerFrame: number }
-  | { type: "render"; id: number; seed: number }
+  | { type: "render"; id: number; seed: number; tone: number }
   | { type: "landMask"; width: number; height: number; seed: number; landRatio: number }
   | { type: "stop" };
 

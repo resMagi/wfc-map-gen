@@ -44,7 +44,10 @@ Started as a TypeScript learning project; now a Rust/WebAssembly core with a Rea
   Hugging Face and cached.
 - **Rendering in the template's art style** (no diffusion): every output cell is filled with pixels from a template cell
   of the same class neighbourhood, preferring the cell the solver actually copied, joined along minimum-error seams
-  (image quilting). Ink drawings are never mirrored. Exports at full template resolution.
+  (image quilting). Drawn terrain keeps continuing one source where it fits about as well, so forests and ranges stay
+  whole. *Even out tones* then pulls each block's paper tone towards its surroundings (per class, ink and shading
+  moved less, coastlines untouched), so the quilt does not show as light and dark tiles. Ink drawings are never
+  mirrored. Exports at full template resolution.
 - **Density control**: the area share of each terrain (forest, hills, mountains, lakes, plains) is pulled towards the
   template's, early and throughout the run; under-represented terrain is seeded in open territory and grows from there.
   Template vs. map shares are shown live, and each target can be overridden (the others make room); the template only
