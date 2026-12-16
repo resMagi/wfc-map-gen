@@ -113,6 +113,11 @@ const FIT_TOLERANCE: f64 = 0.1;
 /// Largest share of the ring around a chunk whose source pattern may be
 /// ruled out there (see `ring_misfit`).
 const MAX_RING_MISFIT: f64 = 0.1;
+/// Edge of the chunks planted in untouched territory. A planted chunk has no
+/// generated surroundings to fit, so a large one would stay a rectangle; a
+/// small one is only a nucleus, and its outline grows from the patterns and
+/// from chunks that have to fit around it.
+const SEED_EDGE: usize = 2;
 /// Weight of the density pull in the chunk score (see `find_source`).
 const GAIN_WEIGHT: f64 = 1.5;
 const CHUNK_CANDIDATES: usize = 12;
@@ -612,7 +617,7 @@ impl Solver {
         // wave rarely admits it any more.
         if let Some((seed, lag)) = self.seed_candidate() {
             if self.rng.f64() < ((lag - 1.0) / 20.0).min(0.5) {
-                if self.try_chunk(seed) {
+                if self.try_chunk(seed, SEED_EDGE) {
                     self.stats.seeds += 1;
                     self.after_success();
                     return self.status;
@@ -620,7 +625,7 @@ impl Solver {
             }
         }
 
-        if self.params.chunk_max > 1 && self.try_chunk(cell) {
+        if self.params.chunk_max > 1 && self.try_chunk(cell, usize::MAX) {
             self.after_success();
             return self.status;
         }
@@ -909,10 +914,12 @@ impl Solver {
         (max - shrink).round().max(1.0) as usize
     }
 
-    fn try_chunk(&mut self, cell: usize) -> bool {
+    /// Copy a rectangle of at most `max_edge` cells a side from the template
+    /// around `cell`, shrinking it until a placement fits.
+    fn try_chunk(&mut self, cell: usize, max_edge: usize) -> bool {
         let (cx, cy) = (cell % self.w, cell / self.w);
-        let mut rw = self.chunk_edge().min(self.w).min(self.m.src_w);
-        let mut rh = self.chunk_edge().min(self.h).min(self.m.src_h);
+        let mut rw = self.chunk_edge().min(max_edge).min(self.w).min(self.m.src_w);
+        let mut rh = self.chunk_edge().min(max_edge).min(self.h).min(self.m.src_h);
         while rw * rh > 1 {
             if let Some((rect, sx, sy)) = self.find_source(cx, cy, rw, rh) {
                 let mark = self.trail_cells.len();
@@ -926,7 +933,7 @@ impl Solver {
                         self.push(c);
                     }
                 }
-                if self.propagate() {
+                if self.restrict_ring(rect, sx, sy) && self.propagate() {
                     let pattern = self.pattern_at(cell).unwrap_or(0);
                     self.decisions.push(Decision {
                         mark,
@@ -1105,6 +1112,54 @@ impl Solver {
         } else {
             bad as f64 / total as f64
         }
+    }
+
+    /// Continue the source's shape one cell beyond a placed chunk: open cells
+    /// around `rect` may only take the class the template has next to the
+    /// source. A chunk border then only becomes an area edge (forest to
+    /// plain, range to plain) where the template has that edge too; inside
+    /// an area the area goes on, and its outline is left to edge pieces of
+    /// the template and to the patterns.
+    fn restrict_ring(&mut self, rect: Rect, sx: usize, sy: usize) -> bool {
+        let m = Rc::clone(&self.m);
+        let wl = self.wl;
+        for j in -1..=rect.h as isize {
+            for i in -1..=rect.w as isize {
+                if i >= 0 && j >= 0 && i < rect.w as isize && j < rect.h as isize {
+                    continue;
+                }
+                let (gx, gy) = (rect.x as isize + i, rect.y as isize + j);
+                let (qx, qy) = (sx as isize + i, sy as isize + j);
+                if gx < 0 || gy < 0 || gx >= self.w as isize || gy >= self.h as isize {
+                    continue;
+                }
+                if qx < 0 || qy < 0 || qx >= m.src_w as isize || qy >= m.src_h as isize {
+                    continue;
+                }
+                let cell = gx as usize + gy as usize * self.w;
+                if self.count[cell] <= 1 {
+                    continue;
+                }
+                let class = m.class_of[m.src_pat[qx as usize + qy as usize * m.src_w] as usize] as usize;
+                let bits = &m.class_bits[class * wl..(class + 1) * wl];
+                let dom = &self.wave[cell * wl..(cell + 1) * wl];
+                if dom.iter().zip(bits).all(|(d, b)| d & !b == 0) {
+                    continue;
+                }
+                if dom.iter().zip(bits).all(|(d, b)| d & b == 0) {
+                    // The wave already rules that class out here.
+                    self.contradiction = Some(cell);
+                    return false;
+                }
+                self.record(cell);
+                for k in 0..wl {
+                    self.wave[cell * wl + k] &= bits[k];
+                }
+                self.update_cell(cell);
+                self.push(cell);
+            }
+        }
+        true
     }
 
     fn source_fits(&self, m: &Model, rect: Rect, sx: usize, sy: usize) -> bool {

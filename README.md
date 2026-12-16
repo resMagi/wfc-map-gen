@@ -18,7 +18,10 @@ Started as a TypeScript learning project; now a Rust/WebAssembly core with a Rea
   template (size up to *max chunk size*, varied by *size noise*, steered away from reused template areas by *copy penalty*).
   After placement a chunk is just many normal cells, so neighbours still fit exactly. A chunk is only placed where the
   template surroundings of its source also fit what is already generated around it; otherwise it is shrunk, down to a
-  single cell. That way the edges of forests and ranges come from edges in the template instead of rectangle borders.
+  single cell. A placed chunk also continues its source one cell outward: the open cells around it may only take the
+  class the template has next to the source. So a chunk border only becomes the edge of a forest or range where the
+  template has that edge as well; chunks planted by the density control are kept to 2x2 nuclei for the same reason.
+  That way the edges of forests and ranges come from edges in the template instead of rectangle borders.
 - **Backtracking and local resets**: contradictions are undone chronologically; if that stalls, a region around the
   conflict is reset and solved again.
 - **Magic reroll brush**: paint over a finished map to regenerate just that area, keeping everything else.
